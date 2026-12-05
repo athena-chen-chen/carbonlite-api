@@ -531,6 +531,7 @@ export class DeletionRecoveryService {
 
   async purge(actor: AuthenticatedUser, candidateIds: string[], token: string, confirmed: boolean) {
     this.assertPlatformAdmin(actor);
+    this.assertIrreversiblePurgeEnabled();
     if (!confirmed) throw new BadRequestException('Explicit purge confirmation is required.');
     const ids = this.exactIds(candidateIds);
     const review = await this.prisma.documentDeletionPurgeReview.findUnique({
@@ -593,6 +594,12 @@ export class DeletionRecoveryService {
       });
       return { status: 'PURGED', candidateIds: ids, purgedFiles: ids.length };
     });
+  }
+
+  private assertIrreversiblePurgeEnabled(): void {
+    // There is no runtime override. Re-enabling requires a reviewed release
+    // with a durable reconciliation protocol for partial storage failures.
+    throw new ForbiddenException('Irreversible quarantine purge is disabled.');
   }
 
   private async loadPurgeCandidates(ids: string[]) {

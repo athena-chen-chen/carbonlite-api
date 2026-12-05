@@ -1,11 +1,14 @@
 import { INestApplication } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import request from 'supertest';
 import {
   DOCUMENT_STORAGE,
   DocumentStorage,
   documentStorageKey,
 } from '../src/documents/document-storage';
+import { resolveDocumentStorageConfiguration } from '../src/documents/filesystem-document-storage';
 import { DeletionRecoveryService } from '../src/deletion-recovery/deletion-recovery.service';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { createE2eApp } from './helpers/e2e-app';
@@ -337,8 +340,10 @@ describe('Recoverable document deletion (e2e)', () => {
     )).toBe(true);
   });
 
-  it('purges only the exact unheld dry-run set and leaves another organization unaffected', async () => {
+  it('denies irreversible purge before review lookup and preserves files and records', async () => {
     const document = await upload(unrelatedToken, `${testRunId}-unrelated-purge.csv`);
+    const activeKey = documentStorageKey(document.fileUrl);
+    const originalBytes = await storage.read(activeKey);
     const deleted = await remove(unrelatedToken, document.id);
     const dryRun = await request(app.getHttpServer())
       .post('/api/admin/storage-reconciliation/purge/dry-run')
@@ -348,19 +353,44 @@ describe('Recoverable document deletion (e2e)', () => {
     createdReviewIds.push(dryRun.body.reviewId);
     expect(dryRun.body).toMatchObject({ status: 'DRY_RUN', dataDeleted: false, filesToPurge: 1 });
 
-    await request(app.getHttpServer())
-      .post('/api/admin/storage-reconciliation/purge')
-      .set(authHeader(operatorToken))
-      .send({
-        candidateIds: [deleted.deletionIntentId],
-        reviewToken: dryRun.body.reviewToken,
-        confirmPurge: true,
-      })
-      .expect(201)
-      .expect(({ body }) => expect(body).toMatchObject({ status: 'PURGED', purgedFiles: 1 }));
-    expect(await prisma.documentDeletionIntent.findUniqueOrThrow({ where: { id: deleted.deletionIntentId } }))
-      .toMatchObject({ status: 'PURGED' });
+    const intent = await prisma.documentDeletionIntent.findUniqueOrThrow({
+      where: { id: deleted.deletionIntentId },
+    });
+    const review = await prisma.documentDeletionPurgeReview.findUniqueOrThrow({
+      where: { id: dryRun.body.reviewId },
+    });
+    const quarantinePath = join(resolveDocumentStorageConfiguration().rootPath, intent.quarantineKey);
+    const payload = {
+      candidateIds: [intent.id],
+      reviewToken: dryRun.body.reviewToken,
+      confirmPurge: true,
+    };
+    const operatorActor = { ...operator.user, role: 'ADMIN', platformRole: 'ADMIN', accountType: 'CUSTOMER' } as const;
+    const lookup = jest.spyOn(prisma.documentDeletionPurgeReview, 'findUnique');
+    const unlink = jest.spyOn(storage, 'purgeQuarantine');
+    try {
+      const execute = '/api/admin/storage-reconciliation/purge';
+      await request(app.getHttpServer()).post(execute).send(payload).expect(401);
+      await request(app.getHttpServer()).post(execute).set(authHeader(tenantToken)).send(payload).expect(403);
+      await request(app.getHttpServer()).post(execute).set(authHeader(operatorToken)).send(payload)
+        .expect(403).expect(({ body }) => expect(body.message).toBe('Irreversible quarantine purge is disabled.'));
+      await expect(recovery.purge(operatorActor, payload.candidateIds, payload.reviewToken, true))
+        .rejects.toMatchObject({ status: 403, message: 'Irreversible quarantine purge is disabled.' });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(unlink).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+      unlink.mockRestore();
+    }
+
+    expect(await readFile(quarantinePath)).toEqual(originalBytes);
+    expect(await storage.exists(activeKey)).toBe(false);
+    expect(await prisma.documentDeletionIntent.findUniqueOrThrow({ where: { id: intent.id } })).toEqual(intent);
+    expect(await prisma.documentDeletionPurgeReview.findUniqueOrThrow({ where: { id: review.id } })).toEqual(review);
     expect(await prisma.organization.findUnique({ where: { id: tenant.user.organizationId } })).not.toBeNull();
+    await request(app.getHttpServer()).post('/api/admin/storage-reconciliation/report')
+      .set(authHeader(operatorToken)).send({ organizationId: unrelated.user.organizationId })
+      .expect(201).expect(({ body }) => expect(body.mutated).toBe(false));
   });
 
   it('can activate a hold against surviving recovery bytes after workspace rows are gone', async () => {
