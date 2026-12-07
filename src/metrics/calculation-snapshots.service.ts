@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CalculationQualityService } from './calculation-quality.service';
 import { scopeForActivity } from './calculation-snapshot';
+import { canonicalizeAirTravelActivity } from '../domain/air-travel/air-travel';
 
 const derivedKeys = ['matchingStatus','reportTreatment','scope','matchedFactorId','matchedFactorName','matchedFactorSourceYear','matchedFactorValue','matchedFactorUnit','matchedFactorVersion','matchedFactorSourceAuthority','matchedFactorSourceDocument','matchedFactorVerificationStatus','matchedFactorConfidenceLevel','matchedFactorAssumptions','factorSelectionReason','factorSelectionExplanation','calculatedEmissionsKgCO2e','calculationStatus','calculationMessage','calculationSnapshot','calculationVersion','calculatedAt'];
 const json = (value: unknown) => JSON.parse(JSON.stringify(value));
@@ -14,7 +15,18 @@ export class CalculationSnapshotsService {
   async prepareCreate(client: Prisma.TransactionClient | PrismaService, input: any, actorUserId?: string) {
     const row = { ...input, id: input.id ?? randomUUID(), createdAt: input.createdAt ?? new Date(), updatedAt: new Date() };
     for (const key of derivedKeys) delete row[key];
-    return { ...row, ...await this.fields(client, row, actorUserId, 1) };
+    const airTravel = canonicalizeAirTravelActivity(row);
+    if (airTravel.derivedRoute) {
+      row.quantity = airTravel.quantity;
+      row.unit = airTravel.unit;
+      row.activityMetadata = airTravel.activityMetadata;
+      row.airTravelRoute = airTravel.derivedRoute;
+    }
+    const hotelActivityBasis = row.hotelActivityBasis;
+    delete row.hotelActivityBasis;
+    const airTravelRoute = row.airTravelRoute;
+    delete row.airTravelRoute;
+    return { ...row, ...await this.fields(client, { ...row, hotelActivityBasis, airTravelRoute }, actorUserId, 1) };
   }
 
   async fields(client: Prisma.TransactionClient | PrismaService, row: any, actorUserId: string | undefined, version: number) {
@@ -45,8 +57,13 @@ export class CalculationSnapshotsService {
     if (calculated) {
       const calculatedAt = new Date();
       detail.scope = fields.scope;
+      if (row.hotelActivityBasis) {
+        const basis = row.hotelActivityBasis;
+        detail.activityBasis = basis;
+        detail.calculationFormula = `${basis.rooms} rooms × ${basis.nights} nights = ${basis.roomNights} room-night; ${detail.calculationFormula}`;
+      }
       const snapshot = { contractVersion: 1, version, calculatedAt: calculatedAt.toISOString(), actorUserId: actorUserId ?? null,
-        input: { activityType: row.activityType, quantity: Number(row.quantity), unit: row.unit, recordDate: new Date(row.recordDate).toISOString(), country: row.jurisdictionCountry ?? null, region: row.jurisdictionRegion ?? null },
+        input: { activityType: row.activityType, quantity: Number(row.quantity), unit: row.unit, recordDate: new Date(row.recordDate).toISOString(), country: row.jurisdictionCountry ?? null, region: row.jurisdictionRegion ?? null, activityBasis: row.hotelActivityBasis ?? null, activityMetadata: row.activityMetadata ?? null, airTravelRoute: row.airTravelRoute ?? null },
         factor: { id: detail.factorId, versionId: detail.factorVersionId, value: detail.factorValue, unit: detail.factorInputUnit, resultUnit: detail.factorResultUnit, provenance: detail.factorProvenance },
         conversion: { inputQuantity: Number(row.quantity), inputUnit: row.unit, calculationQuantity: detail.calculationQuantity ?? Number(row.quantity), factorInputUnit: detail.factorInputUnit },
         result: { value: detail.calculatedEmissionsKgCO2e, unit: 'kgCO2e', scope: fields.scope }, detail };
@@ -57,12 +74,30 @@ export class CalculationSnapshotsService {
   }
 
   async recalculate(client: Prisma.TransactionClient, row: any, actorUserId?: string) {
-    const fields = await this.fields(client, row, actorUserId, (row.calculationVersion ?? 0) + 1);
+    const previousHotelBasis = row.calculationSnapshot?.input?.activityBasis ?? null;
+    const airTravel = canonicalizeAirTravelActivity(row);
+    const fields = await this.fields(
+      client,
+      { ...row, quantity: airTravel.quantity, unit: airTravel.unit, activityMetadata: airTravel.activityMetadata ?? row.activityMetadata, hotelActivityBasis: previousHotelBasis, airTravelRoute: airTravel.derivedRoute },
+      actorUserId,
+      (row.calculationVersion ?? 0) + 1,
+    );
+    // Legacy metrics may be the only historical calculation evidence. Archive
+    // them before invalidating the current projection, just as we retain snapshots.
+    const previousMetrics = row.calculationSnapshot ? [] : await client.metricResult.findMany({
+      where: { organizationId: row.organizationId, activityDataId: row.id, metricType: 'CARBON_EMISSION' },
+    });
+    const previousCalculation = row.calculationSnapshot ?? { activityData: row, metricResults: previousMetrics };
     const updated = await client.activityData.update({ where: { id: row.id, organizationId: row.organizationId, calculationVersion: row.calculationVersion ?? 0 }, data: fields });
+    // This shares the caller's transaction with the state/snapshot transition.
+    // Explicit metric calculation recreates a projection only for a valid result.
+    await client.metricResult.deleteMany({ where: {
+      organizationId: row.organizationId, activityDataId: row.id, metricType: 'CARBON_EMISSION',
+    } });
     await client.auditLog.create({ data: { organizationId: row.organizationId, userId: actorUserId ?? null,
       action: 'RECALCULATE_ACTIVITY_RECORD', entityType: 'ActivityData', entityId: row.id,
       description: 'Explicit activity calculation; previous result retained in audit history.',
-      ...(row.calculationSnapshot ? { oldValue: json(row.calculationSnapshot) } : {}), newValue: json({ calculationSnapshot: updated.calculationSnapshot, status: updated.calculationStatus }) } });
+      oldValue: json(previousCalculation), newValue: json({ calculationSnapshot: updated.calculationSnapshot, status: updated.calculationStatus }) } });
     await client.userActivityEvent.create({ data: { organizationId: row.organizationId, userId: actorUserId ?? null,
       eventName: 'ACTIVITY_RECORD_RECALCULATED', entityType: 'ActivityData', entityId: row.id,
       metadata: { previousVersion: row.calculationVersion ?? 0, version: updated.calculationVersion } } });

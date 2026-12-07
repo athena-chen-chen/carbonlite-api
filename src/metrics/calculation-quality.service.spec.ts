@@ -1,6 +1,21 @@
+import { LEGITIMATE_OFFICIAL_FACTOR } from '../test-support/legitimate-factor-metadata';
 import { Prisma } from '@prisma/client';
 import { CalculationQualityService } from './calculation-quality.service';
-import { normalizeJurisdictionRegion } from './metrics.utils';
+import { normalizeJurisdictionRegion, normalizeUnit } from './metrics.utils';
+import { ECCC_ELECTRICITY_CANADA_2026_PACK } from '../../prisma/library/eccc-electricity-canada-2026';
+import {
+  ECCC_NATURAL_GAS_ALBERTA_2026_FACTOR_ID,
+  ecccNaturalGasAlberta2026Legacy,
+} from '../../prisma/library/eccc-natural-gas-alberta-2026';
+import {
+  ECCC_GASOLINE_2026_FACTOR_ID,
+  ecccGasoline2026Legacy,
+} from '../../prisma/library/eccc-refined-petroleum-2026';
+import {
+  DESNZ_HOTEL_CANADA_2026_FACTOR_ID,
+  desnzHotelCanada2026Legacy,
+} from '../../prisma/library/desnz-hotel-canada-2026';
+import { EPA_AIR_TRAVEL_2025_PACK } from '../../prisma/library/epa-air-travel-2025';
 
 describe('CalculationQualityService', () => {
   const service = new CalculationQualityService(null as never);
@@ -55,10 +70,7 @@ describe('CalculationQualityService', () => {
       unit: 'liters',
       factorValue: new Prisma.Decimal(2.68),
       resultUnit: 'kgCO2e',
-      sourceName: null,
-      sourceReference: null,
-      sourceAuthority: 'Test Authority',
-      sourceDocument: 'Test factor table',
+      ...LEGITIMATE_OFFICIAL_FACTOR,
       sourceYear: 2025,
       sourceUrl: 'https://example.com/factor',
       methodology: null,
@@ -123,6 +135,117 @@ describe('CalculationQualityService', () => {
       factorValue: 1.89,
       calculatedEmissionsKgCO2e: 1890,
     });
+  });
+
+  it.each([
+    [3, 22.2],
+    [6, 44.4],
+  ])('calculates %s canonical Hotel room-night exactly once', (quantity, emissions) => {
+    const result = service.evaluate({
+      organization,
+      records: [record({
+        activityType: 'HOTEL',
+        quantity: new Prisma.Decimal(quantity),
+        unit: 'room-night',
+        recordDate: new Date('2026-06-30T00:00:00.000Z'),
+        jurisdictionCountry: 'Canada',
+      })],
+      factors: [factor({
+        id: 'hotel-canada-2026',
+        name: 'Hotel stay - Canada - occupied room-night - 2026',
+        activityType: 'HOTEL',
+        jurisdiction: 'Canada',
+        country: 'Canada',
+        unit: 'room-night',
+        factorValue: new Prisma.Decimal(7.4),
+        sourceYear: 2026,
+      })],
+    });
+
+    expect(normalizeUnit('room-night')).toBe('room-night');
+    expect(result.totalEstimatedEmissionsKgCO2e).toBeCloseTo(emissions, 10);
+    expect(result.recordsCalculated).toBe(1);
+    expect(result.calculationDetails).toHaveLength(1);
+    expect(result.calculationDetails[0]).toMatchObject({
+      status: 'CALCULATED',
+      activityQuantity: quantity,
+      calculationQuantity: quantity,
+      calculationUnit: 'room-night',
+      factorId: 'hotel-canada-2026',
+      factorValue: 7.4,
+      factorInputUnit: 'room-night',
+      calculatedEmissionsKgCO2e: emissions,
+    });
+  });
+
+  it('keeps generic Hotel nights unmatched and excluded from totals', () => {
+    const result = service.evaluate({
+      organization,
+      records: [record({
+        activityType: 'HOTEL',
+        quantity: new Prisma.Decimal(3),
+        unit: 'nights',
+        recordDate: new Date('2026-06-30T00:00:00.000Z'),
+        jurisdictionCountry: 'Canada',
+      })],
+      factors: [factor({
+        id: 'hotel-canada-2026',
+        activityType: 'HOTEL',
+        jurisdiction: 'Canada',
+        country: 'Canada',
+        unit: 'room-night',
+        factorValue: new Prisma.Decimal(7.4),
+        sourceYear: 2026,
+      })],
+    });
+
+    expect(result.totalEstimatedEmissionsKgCO2e).toBe(0);
+    expect(result.recordsCalculated).toBe(0);
+    expect(result.calculationDetails[0]).toMatchObject({
+      status: 'MISSING_FACTOR',
+      calculatedEmissionsKgCO2e: null,
+      availableUnitsForActivityType: ['room-night'],
+    });
+  });
+
+  it('includes canonical Hotel emissions once in the paid-pilot mixed aggregate', () => {
+    const albertaElectricity = ECCC_ELECTRICITY_CANADA_2026_PACK.find(
+      (entry) => entry.definition.code === 'AB',
+    )!;
+    const mediumAir = EPA_AIR_TRAVEL_2025_PACK.find(
+      (entry) => entry.definition.haulCategory === 'MEDIUM',
+    )!;
+    const factors = [
+      { id: albertaElectricity.factorId, ...albertaElectricity.legacy },
+      { id: ECCC_NATURAL_GAS_ALBERTA_2026_FACTOR_ID, ...ecccNaturalGasAlberta2026Legacy },
+      { id: ECCC_GASOLINE_2026_FACTOR_ID, ...ecccGasoline2026Legacy },
+      { id: DESNZ_HOTEL_CANADA_2026_FACTOR_ID, ...desnzHotelCanada2026Legacy },
+      { id: mediumAir.factorId, ...mediumAir.legacy },
+    ] as any;
+    const result = service.evaluate({
+      organization,
+      records: [
+        record({ id: 'electricity', activityType: 'ELECTRICITY', quantity: new Prisma.Decimal(1250), unit: 'kWh', recordDate: new Date('2026-06-30'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta' }),
+        record({ id: 'natural-gas', activityType: 'NATURAL_GAS', quantity: new Prisma.Decimal(8.5), unit: 'GJ', recordDate: new Date('2026-06-30'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta' }),
+        record({ id: 'gasoline', activityType: 'GASOLINE', quantity: new Prisma.Decimal(350), unit: 'L', recordDate: new Date('2026-06-30'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta' }),
+        record({ id: 'hotel', activityType: 'HOTEL', quantity: new Prisma.Decimal(6), unit: 'room-night', recordDate: new Date('2026-06-30'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta' }),
+        record({ id: 'air', activityType: 'AIR_TRAVEL', quantity: new Prisma.Decimal('5377.3586266'), unit: 'passenger-km', recordDate: new Date('2025-06-30'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta', activityMetadata: { schemaVersion: 1, type: 'AIR_TRAVEL', originAirport: 'YYC', destinationAirport: 'YYZ', passengerCount: 1, tripType: 'ROUND_TRIP' } }),
+        record({ id: 'unresolved', activityType: 'HOTEL', quantity: new Prisma.Decimal(3), unit: 'widgets', recordDate: new Date('2026-06-30'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta' }),
+      ],
+      factors,
+    });
+
+    const calculated = result.calculationDetails.filter((detail) => detail.status === 'CALCULATED');
+    const hotel = calculated.filter((detail) => detail.activityDataId === 'hotel');
+    expect(hotel).toHaveLength(1);
+    expect(hotel[0].calculatedEmissionsKgCO2e).toBeCloseTo(44.4, 10);
+    expect(result.calculationDetails.find((detail) => detail.activityDataId === 'unresolved'))
+      .toMatchObject({ status: 'INVALID_UNIT', calculatedEmissionsKgCO2e: null });
+    expect(result.totalEstimatedEmissionsKgCO2e).toBeCloseTo(
+      calculated.reduce((total, detail) => total + detail.calculatedEmissionsKgCO2e!, 0),
+      10,
+    );
+    expect(calculated).toHaveLength(5);
   });
 
   it('does not calculate electricity without a province', () => {
@@ -230,7 +353,7 @@ describe('CalculationQualityService', () => {
     });
   });
 
-  it('does not treat placeholder wording in confidence as electricity factor eligibility', () => {
+  it('rejects placeholder confidence in a demo-disabled organization', () => {
     const result = service.evaluate({
       organization,
       records: [
@@ -261,12 +384,11 @@ describe('CalculationQualityService', () => {
       ],
     });
 
-    expect(result.totalEstimatedEmissionsKgCO2e).toBe(519.4);
+    expect(result.totalEstimatedEmissionsKgCO2e).toBe(0);
     expect(result.calculationDetails[0]).toMatchObject({
-      status: 'CALCULATED',
-      factorId: 'electricity-ab-low-placeholder-label',
-      matchingStatus: 'MATCHED',
-      calculatedEmissionsKgCO2e: 519.4,
+      status: 'MISSING_FACTOR',
+      matchingStatus: 'MISSING_FACTOR',
+      calculatedEmissionsKgCO2e: null,
     });
   });
 
@@ -338,6 +460,9 @@ describe('CalculationQualityService', () => {
       status: 'VERIFIED',
       confidenceLevel: 'OFFICIAL_GOVERNMENT',
       verified: true,
+      verificationStatus: 'VERIFIED',
+      applicability: 'CORPORATE_INVENTORY',
+      emissionBasis: 'DIRECT_CO2E',
       reviewedBy: 'reviewer-1',
       reviewedAt: new Date(),
       reviewNotes: null,
@@ -524,7 +649,7 @@ describe('CalculationQualityService', () => {
     });
   });
 
-  it('infers Alberta electricity jurisdiction from utility source metadata', () => {
+  it('infers jurisdiction but fails closed when only a different-year electricity factor exists', () => {
     const result = service.evaluate({
       organization: { ...organization, provinceState: null, country: null },
       records: [
@@ -542,25 +667,21 @@ describe('CalculationQualityService', () => {
       factors: [],
       governedFactors: [
         governedFactor({
-          id: 'factor-version-ab-demo-2025',
+          id: 'factor-version-ab-2025',
           factorValue: new Prisma.Decimal(0.53),
           factorYear: 2025,
-          status: 'DRAFT',
-          confidenceLevel: 'DEMO',
+          status: 'VERIFIED',
+          confidenceLevel: 'OFFICIAL_GOVERNMENT',
         }),
       ],
     });
 
-    expect(result.totalEstimatedEmissionsKgCO2e).toBe(2268.4);
+    expect(result.totalEstimatedEmissionsKgCO2e).toBe(0);
     expect(result.calculationDetails[0]).toMatchObject({
-      status: 'CALCULATED',
+      status: 'MISSING_FACTOR',
       jurisdictionRegion: 'Alberta',
       jurisdictionSource: 'source',
       jurisdictionAssumed: true,
-      matchingStatus: 'MATCHED',
-      matchedBy: 'NEAREST_YEAR',
-      factorPriority: 'DEMO_ALLOWED',
-      factorSelectionReason: 'PILOT_DEFAULT_FALLBACK',
     });
   });
 
@@ -642,7 +763,7 @@ describe('CalculationQualityService', () => {
     expect(normalizeJurisdictionRegion(null)).toBeNull();
   });
 
-  it('uses nearest prior year factor with warning', () => {
+  it('fails closed instead of using a prior-year electricity factor', () => {
     const result = service.evaluate({
       organization,
       records: [
@@ -659,15 +780,11 @@ describe('CalculationQualityService', () => {
       governedFactors: [governedFactor()],
     });
 
-    expect(result.totalEstimatedEmissionsKgCO2e).toBe(500);
+    expect(result.totalEstimatedEmissionsKgCO2e).toBe(0);
     expect(result.calculationDetails[0]).toMatchObject({
-      matchingStatus: 'MATCHED',
-      matchedBy: 'PRIOR_YEAR',
-      factorSelectionReason: 'PRIOR_YEAR_FALLBACK',
-      factorYear: 2025,
+      status: 'MISSING_FACTOR',
       recordYear: 2026,
     });
-    expect(result.calculationDetails[0].factorSelectionExplanation).toContain('No exact 2026 factor was available');
   });
 
   it('uses country-level fuel factor when province-specific factor is absent', () => {
@@ -971,28 +1088,35 @@ describe('CalculationQualityService', () => {
       const result = service.evaluate({ organization, records: [record()], factors: [factor({ methodologyProvenance: { sectorApplicability: ['Industrial'] } })] });
       expect(result.calculationDetails[0].status).toBe('MISSING_FACTOR');
     });
-    it('keeps 980 kWh corporate electricity at 0.53 when newer convertible EGDF is present', () => {
-      const result = service.evaluate({ organization, records: [record({ activityType: 'ELECTRICITY', unit: 'kWh', quantity: new Prisma.Decimal(980), recordDate: new Date('2026-01-01'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta' })],
-        factors: [factor({ activityType: 'ELECTRICITY', unit: 'kWh', factorValue: new Prisma.Decimal(.53), sourceYear: 2026, country: 'Canada', region: 'Alberta' })],
-        governedFactors: [governedFactor({ applicability: 'ALBERTA_OFFSET_PROJECT', inputUnit: 'MWh', factorValue: new Prisma.Decimal(.4303), resultUnit: 'tCO2e', factorYear: 2026 })] });
-      expect(result.totalEstimatedEmissionsKgCO2e).toBe(519.4);
-      expect(result.calculationDetails[0].factorValue).toBe(.53);
+    it('fails closed instead of using the Alberta pilot estimate, EGDF, or ECCC references', () => {
+      const result = service.evaluate({
+        organization: { ...organization, allowDemoFactorsForCalculations: true },
+        records: [record({ activityType: 'ELECTRICITY', unit: 'kWh', quantity: new Prisma.Decimal(980), recordDate: new Date('2026-01-01'), jurisdictionCountry: 'Canada', jurisdictionRegion: 'Alberta' })],
+        factors: [
+          factor({ activityType: 'ELECTRICITY', unit: 'kWh', factorValue: new Prisma.Decimal(.53), sourceYear: 2026, country: 'Canada', region: 'Alberta', sourceAuthority: 'CarbonLite System Defaults', sourceDocument: 'CarbonLite Default Factor Library v1.0' }),
+          factor({ id: 'eccc-electricity-ab-2025', activityType: 'ELECTRICITY', unit: 'kWh', factorValue: new Prisma.Decimal(.49), sourceYear: 2025, country: 'Canada', region: 'Alberta', applicability: 'REFERENCE_ONLY' }),
+          factor({ id: 'eccc-electricity-ab-2026', activityType: 'ELECTRICITY', unit: 'kWh', factorValue: new Prisma.Decimal(.438), sourceYear: 2026, country: 'Canada', region: 'Alberta', applicability: 'REFERENCE_ONLY' }),
+        ],
+        governedFactors: [governedFactor({ applicability: 'ALBERTA_OFFSET_PROJECT', inputUnit: 'MWh', factorValue: new Prisma.Decimal(.4303), resultUnit: 'tCO2e', factorYear: 2026 })],
+      });
+      expect(result.totalEstimatedEmissionsKgCO2e).toBe(0);
+      expect(result.calculationDetails[0]).toMatchObject({
+        status: 'MISSING_FACTOR', calculatedEmissionsKgCO2e: null, factorId: null,
+      });
     });
-    it('keeps ENMAX direct GJ and refuses ungoverned m3 to GJ conversion', () => {
-      const gas = factor({ activityType: 'NATURAL_GAS', unit: 'GJ', factorValue: new Prisma.Decimal(49.44), sourceYear: null, country: 'Canada', jurisdiction: 'Canada (Generic)', sourceAuthority: 'Environment and Climate Change Canada', methodologyProvenance: { quantityBasis: 'ENERGY_HHV' } });
+    it('rejects the approximate Table A8 GJ reference and refuses ungoverned m3 to GJ conversion', () => {
+      const gas = factor({ id: 'eccc-natural-gas-canada-generic-gj-2025', activityType: 'NATURAL_GAS', unit: 'GJ', factorValue: new Prisma.Decimal(49.44), sourceYear: null, country: 'Canada', jurisdiction: 'Canada (Generic)', sourceAuthority: 'Environment and Climate Change Canada', methodologyProvenance: { sourceVersion: 'ECCC_EPR_2025_TABLE_A8', quantityBasis: 'ENERGY_HHV' } });
       const component = factor({ id: 'component', activityType: 'NATURAL_GAS', unit: 'm3', emissionBasis: 'CO2_COMPONENT', applicability: 'ALBERTA_TIER_SGRR' });
       const evaluate = (unit: string, quantity: number) => service.evaluate({ organization, records: [record({ activityType: 'NATURAL_GAS', unit, quantity: new Prisma.Decimal(quantity) })], factors: [component, gas] });
       const detail = evaluate('GJ', 3).calculationDetails[0];
-      expect(detail.factorValue).toBe(49.44);
-      expect(detail.calculatedEmissionsKgCO2e).toBe(148.32);
-      expect(detail.sourceAuthority).toBe('Environment and Climate Change Canada');
-      expect(detail.factorSelectionReason).toBe('GENERIC_JURISDICTION_FALLBACK');
+      expect(detail.status).toBe('MISSING_FACTOR');
+      expect(detail.calculatedEmissionsKgCO2e).toBeNull();
       expect(evaluate('m3', 100).calculationDetails[0].status).toBe('MISSING_FACTOR');
     });
-    it('legacy null governance remains valid, direct basis remains matchable', () => {
+    it('keeps legacy null governance fail-closed', () => {
       for (const emissionBasis of [undefined, null, 'DIRECT_CO2E']) {
         const result = service.evaluate({ organization, records: [record()], factors: [factor({ applicability: null, emissionBasis })] });
-        expect(result.totalEstimatedEmissionsKgCO2e).toBe(268);
+        expect(result.totalEstimatedEmissionsKgCO2e).toBe(0);
       }
     });
   });

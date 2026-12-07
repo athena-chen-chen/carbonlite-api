@@ -1,34 +1,50 @@
+import { isPlatformAdmin } from '../common/permissions/workspace-permissions';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
+  Optional,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import bcrypt from 'bcryptjs';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
-import { MembershipRole, Prisma, UserRole } from '@prisma/client';
+import {
+  MembershipRole,
+  Organization,
+  OrganizationCustomerStatus,
+  Prisma,
+  UserRole,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { RegisterDto } from './dto/register.dto';
 import { AuditLogService } from '../audit-log/audit-log.service';
-import { ActivityTrackingService } from '../activity-tracking/activity-tracking.service';
-import { CreatePilotReviewerDto } from './dto/create-pilot-reviewer.dto';
+import { ActivityTrackingService, trackOptionalActivity } from '../activity-tracking/activity-tracking.service';
+import {
+  CreatePilotReviewerDto,
+  InvitationPurpose,
+} from './dto/create-pilot-reviewer.dto';
 import { DeactivatePilotReviewerDto } from './dto/deactivate-pilot-reviewer.dto';
 import { RegeneratePilotReviewerInviteDto } from './dto/regenerate-pilot-reviewer-invite.dto';
 import { SetPasswordDto } from './dto/set-password.dto';
 import {
   GOLDEN_SAMPLE_WORKSPACE_NAME,
-  ensureGoldenSampleDataForWorkspace,
+  GoldenSampleDataService,
 } from '../sample-data/golden-sample-data.service';
+import { assertPublicRegistrationEnabled } from '../common/security/security-policy';
+import { SYNTHETIC_ONLY_PILOT_NOTICE } from '../common/policies/synthetic-only-pilot';
 
 export type AuthenticatedUser = {
+  allowDemoFactorsForCalculations?: boolean;
   id: string;
   email: string;
   organizationId: string;
   organizationName: string;
   role: UserRole;
+  platformRole?: UserRole;
   membershipRole?: MembershipRole | null;
   accountType?: string | null;
 };
@@ -46,6 +62,7 @@ type SafeUserSource = Prisma.UserGetPayload<{
 };
 
 const PILOT_REVIEWER_ACCOUNT_TYPE = 'PILOT_REVIEWER';
+const CUSTOMER_ACCOUNT_TYPE = 'CUSTOMER';
 const DEFAULT_PILOT_WORKSPACE_NAME = GOLDEN_SAMPLE_WORKSPACE_NAME;
 const DEFAULT_INVITE_TTL_HOURS = 48;
 const EMAIL_VALIDATION_MESSAGE =
@@ -67,9 +84,12 @@ export class AuthService {
     private readonly jwt: JwtService,
     private readonly auditLog: AuditLogService,
     private readonly activityTracking: ActivityTrackingService,
+    @Optional() private readonly goldenSampleData?: GoldenSampleDataService,
   ) {}
 
   async register(dto: RegisterDto) {
+    assertPublicRegistrationEnabled();
+
     const email = dto.email.toLowerCase().trim();
     const organizationName = dto.organizationName.trim();
     const passwordHash = await bcrypt.hash(dto.password, 10);
@@ -96,7 +116,7 @@ export class AuthService {
         });
       });
 
-      await this.activityTracking.track({
+      await trackOptionalActivity(this.activityTracking, {
         organizationId: user.organizationId,
         userId: user.id,
         eventName: 'USER_REGISTERED',
@@ -153,6 +173,7 @@ export class AuthService {
         'Account setup is incomplete. Please contact an administrator.',
       );
     }
+    this.assertOrganizationAccessible(user);
 
     const passwordMatches = await bcrypt.compare(password, user.passwordHash);
     if (!passwordMatches) {
@@ -182,7 +203,7 @@ export class AuthService {
       description: 'User logged out',
     });
 
-    await this.activityTracking.track({
+    await trackOptionalActivity(this.activityTracking, {
       organizationId: user.organizationId,
       userId: user.id,
       eventName: 'USER_LOGGED_OUT',
@@ -197,7 +218,7 @@ export class AuthService {
     currentUser: AuthenticatedUser,
     dto: CreatePilotReviewerDto,
   ) {
-    if (currentUser.role !== UserRole.ADMIN) {
+    if (!isPlatformAdmin(currentUser)) {
       throw new ForbiddenException(
         'You do not have permission to create pilot reviewers.',
       );
@@ -211,6 +232,7 @@ export class AuthService {
       DEFAULT_PILOT_WORKSPACE_NAME;
     const expiresAt = dto.expiresAt || dto.expires;
     const accountExpiresAt = expiresAt ? new Date(expiresAt) : null;
+    const invitationPurpose = dto.invitationPurpose;
 
     if (!fullName) {
       throw new BadRequestException('Pilot reviewer name is required.');
@@ -229,13 +251,18 @@ export class AuthService {
     const { firstName, lastName } = this.splitName(fullName);
 
     const result = await this.prisma.$transaction(async (tx) => {
-      const workspace = dto.workspaceId
+      const existingWorkspace = dto.workspaceId
         ? await tx.organization.findUnique({ where: { id: dto.workspaceId } })
         : await this.findOrCreatePilotWorkspace(tx, workspaceName);
 
-      if (!workspace) {
+      if (!existingWorkspace) {
         throw new BadRequestException('Selected workspace was not found.');
       }
+      const workspace = await this.prepareWorkspaceForInvitation(
+        tx,
+        existingWorkspace,
+        invitationPurpose,
+      );
 
       const existingUser = await tx.user.findUnique({ where: { email } });
       if (existingUser?.role === UserRole.ADMIN) {
@@ -287,15 +314,22 @@ export class AuthService {
         },
       });
 
-      await ensureGoldenSampleDataForWorkspace(tx, workspace.id, {
-        createdById: user.id,
-      });
+      if (invitationPurpose === InvitationPurpose.DEMO) {
+        await this.sampleData.ensureGoldenSampleDataInTransaction(tx, workspace.id, {
+          createdById: user.id,
+        });
+      }
 
       return { user, workspace };
     });
 
     return {
       success: true,
+      invitationPurpose,
+      usageNotice:
+        invitationPurpose === InvitationPurpose.CUSTOMER
+          ? SYNTHETIC_ONLY_PILOT_NOTICE
+          : undefined,
       pilotReviewer: {
         name: this.formatUserName(result.user.firstName, result.user.lastName),
         email: result.user.email,
@@ -313,7 +347,7 @@ export class AuthService {
     currentUser: AuthenticatedUser,
     dto: DeactivatePilotReviewerDto,
   ) {
-    if (currentUser.role !== UserRole.ADMIN) {
+    if (!isPlatformAdmin(currentUser)) {
       throw new ForbiddenException(
         'You do not have permission to deactivate pilot reviewers.',
       );
@@ -367,7 +401,7 @@ export class AuthService {
     currentUser: AuthenticatedUser,
     dto: RegeneratePilotReviewerInviteDto,
   ) {
-    if (currentUser.role !== UserRole.ADMIN) {
+    if (!isPlatformAdmin(currentUser)) {
       throw new ForbiddenException(
         'You do not have permission to regenerate pilot reviewer invite links.',
       );
@@ -452,6 +486,7 @@ export class AuthService {
         organizationId: 'admin-script',
         organizationName: 'CarbonLite Admin Script',
         role: UserRole.ADMIN,
+        platformRole: UserRole.ADMIN,
       };
     }
 
@@ -534,6 +569,7 @@ export class AuthService {
     }
 
     this.assertAccountNotExpired(user);
+    this.assertOrganizationAccessible(user);
 
     return this.toSafeUser(user);
   }
@@ -551,6 +587,10 @@ export class AuthService {
         organizationId: safeUser.organizationId,
       } satisfies JwtPayload),
       user: safeUser,
+      usageNotice:
+        safeUser.accountType === CUSTOMER_ACCOUNT_TYPE
+          ? SYNTHETIC_ONLY_PILOT_NOTICE
+          : undefined,
     };
   }
 
@@ -559,14 +599,22 @@ export class AuthService {
   ) {
     if (
       user.accountType !== PILOT_REVIEWER_ACCOUNT_TYPE ||
-      user.organization?.name !== GOLDEN_SAMPLE_WORKSPACE_NAME
+      user.organization?.customerStatus !== OrganizationCustomerStatus.DEMO ||
+      user.organization.allowDemoFactorsForCalculations !== true
     ) {
       return;
     }
 
-    await ensureGoldenSampleDataForWorkspace(this.prisma, user.organizationId, {
+    await this.sampleData.ensureGoldenSampleDataForWorkspace(user.organizationId, {
       createdById: user.id,
     });
+  }
+
+  private get sampleData() {
+    if (!this.goldenSampleData) {
+      throw new ServiceUnavailableException('Legal hold enforcement is unavailable.');
+    }
+    return this.goldenSampleData;
   }
 
   private toSafeUser(user: SafeUserSource): AuthenticatedUser {
@@ -581,10 +629,12 @@ export class AuthService {
       email: user.email,
       organizationId: user.organizationId,
       organizationName: user.organization.name,
+      allowDemoFactorsForCalculations: user.organization.allowDemoFactorsForCalculations === true,
       role: this.resolveEffectiveUserRole(
         user.role,
         user.memberships?.[0]?.role,
       ),
+      platformRole: user.role,
       membershipRole: user.memberships?.[0]?.role ?? null,
       accountType: user.accountType,
     };
@@ -640,7 +690,44 @@ export class AuthService {
       data: {
         name: workspaceName,
         slug: await this.createUniqueOrganizationSlug(tx, workspaceName),
-        allowDemoFactorsForCalculations: true,
+        allowDemoFactorsForCalculations: false,
+        customerStatus: OrganizationCustomerStatus.PENDING,
+      },
+    });
+  }
+
+  private async prepareWorkspaceForInvitation(
+    tx: Prisma.TransactionClient,
+    workspace: Organization,
+    invitationPurpose: InvitationPurpose,
+  ) {
+    if (
+      workspace.customerStatus === OrganizationCustomerStatus.ACTIVE ||
+      workspace.customerStatus === OrganizationCustomerStatus.SUSPENDED
+    ) {
+      throw new ConflictException(
+        'Active or suspended customer organizations cannot be prepared through the pilot invitation workflow.',
+      );
+    }
+
+    if (invitationPurpose === InvitationPurpose.DEMO) {
+      return tx.organization.update({
+        where: { id: workspace.id },
+        data: {
+          customerStatus: OrganizationCustomerStatus.DEMO,
+          allowDemoFactorsForCalculations: true,
+        },
+      });
+    }
+
+    return tx.organization.update({
+      where: { id: workspace.id },
+      data: {
+        customerStatus:
+          workspace.customerStatus === OrganizationCustomerStatus.DEMO
+            ? OrganizationCustomerStatus.PILOT
+            : workspace.customerStatus,
+        allowDemoFactorsForCalculations: false,
       },
     });
   }
@@ -752,6 +839,22 @@ export class AuthService {
     }
   }
 
+  private assertOrganizationAccessible(user: {
+    organization?: {
+      isActive?: boolean;
+      customerStatus?: OrganizationCustomerStatus;
+    } | null;
+  }) {
+    if (
+      user.organization?.isActive === false ||
+      user.organization?.customerStatus === OrganizationCustomerStatus.SUSPENDED
+    ) {
+      throw new UnauthorizedException(
+        'Organization access is unavailable. Please contact an administrator.',
+      );
+    }
+  }
+
   private async tryLocalDemoLogin(email: string, password: string) {
     if (process.env.LOCAL_DEMO_AUTH_ENABLED !== 'true') return null;
 
@@ -778,6 +881,7 @@ export class AuthService {
         process.env.LOCAL_DEMO_ORGANIZATION_NAME ||
         'CarbonLite Pilot Demo Workspace',
       role: UserRole.ADMIN,
+      platformRole: UserRole.ADMIN,
     };
 
     await this.recordLoginActivity({
@@ -797,39 +901,24 @@ export class AuthService {
     };
   }
 
-  private async recordLoginActivity(input: {
-    organizationId: string;
-    userId: string;
-  }) {
+  private async recordLoginActivity(input: { organizationId: string; userId: string }) {
     try {
       await this.auditLog.log({
-        organizationId: input.organizationId,
-        userId: input.userId,
-        action: 'LOGIN',
-        entityType: 'Authentication',
-        entityId: input.userId,
+        organizationId: input.organizationId, userId: input.userId,
+        action: 'LOGIN', entityType: 'Authentication', entityId: input.userId,
         description: 'User logged in',
       });
-    } catch (error) {
-      this.logger.warn(
-        `Login audit logging failed: ${getErrorMessage(error)}`,
-      );
+    } catch {
+      try {
+        this.logger.warn(`Optional login audit failed organizationId=${input.organizationId.slice(0, 100)} userId=${input.userId.slice(0, 100)}`);
+      } catch { /* Logging cannot invalidate a successful login. */ }
     }
-
-    try {
-      await this.activityTracking.track({
-        organizationId: input.organizationId,
-        userId: input.userId,
-        eventName: 'USER_LOGGED_IN',
-        entityType: 'User',
-        entityId: input.userId,
-      });
-    } catch (error) {
-      this.logger.warn(
-        `Login activity tracking failed: ${getErrorMessage(error)}`,
-      );
-    }
+    await trackOptionalActivity(this.activityTracking, {
+      organizationId: input.organizationId, userId: input.userId,
+      eventName: 'USER_LOGGED_IN', entityType: 'User', entityId: input.userId,
+    });
   }
+
 }
 
 function isDatabaseUnavailableError(error: unknown) {

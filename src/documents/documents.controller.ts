@@ -1,3 +1,4 @@
+import { WorkspaceMutationGuard } from '../auth/guards/workspace-mutation.guard';
 import {
   Controller,
   Delete,
@@ -15,8 +16,7 @@ import {
   UseGuards,
   Headers,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
-import { createReadStream } from 'fs';
+import { DocumentUploadInterceptor } from './document-upload-storage';
 import { Response } from 'express';
 import { DocumentsService } from './documents.service';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
@@ -26,7 +26,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { throwCapturedAppError } from '../common/monitoring/capture-app-error';
 import { assertCanContributeActivityData } from '../common/permissions/activity-data-permissions';
 
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, WorkspaceMutationGuard)
 @Controller('documents')
 export class DocumentsController {
   constructor(
@@ -35,7 +35,7 @@ export class DocumentsController {
   ) {}
 
   @Post('upload')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(DocumentUploadInterceptor)
   async upload(
     @CurrentUser() user: AuthenticatedUser,
     @UploadedFile() file: Express.Multer.File,
@@ -130,8 +130,7 @@ export class DocumentsController {
       'Content-Disposition': `inline; filename="${this.escapeFileName(file.fileName)}"`,
     });
 
-    // TODO: Long-term production storage should use S3/Supabase Storage instead of local Render disk.
-    return new StreamableFile(createReadStream(file.absolutePath));
+    return new StreamableFile(file.contents);
   }
 
   @Delete(':id')

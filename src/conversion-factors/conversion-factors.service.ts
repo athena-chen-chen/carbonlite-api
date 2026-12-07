@@ -1,9 +1,13 @@
+import { isFactorAllowedForWorkspace } from './factor-calculation-policy';
+export type FactorAccessScope = { organizationId: string } | { platform: true };
 import { isInventoryFactorEligible, snapshotFactorProvenance, FactorProvenanceSnapshot } from './factor-governance';
 import {
   BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ActivityType, FactorStatus, FactorType, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -13,12 +17,14 @@ import { ConversionFactorQueryDto } from './dto/conversion-factor-query.dto';
 import { CreateFactorVersionDto } from './dto/create-factor-version.dto';
 import { UpdateFactorVersionDraftDto } from './dto/update-factor-version-draft.dto';
 import { AuditLogService } from '../audit-log/audit-log.service';
-import { ActivityTrackingService } from '../activity-tracking/activity-tracking.service';
+import { ActivityTrackingService, trackOptionalActivity } from '../activity-tracking/activity-tracking.service';
+import { LegalHoldsService } from '../legal-holds/legal-holds.service';
 import {
   normalizeJurisdictionCountry,
   normalizeJurisdictionRegion,
   normalizeUnit,
 } from '../metrics/metrics.utils';
+import { airTravelFactorMatchesRoute } from '../domain/air-travel/air-travel-factor-selection';
 
 type ApplicableFactorInput = {
   activityType: string;
@@ -34,6 +40,7 @@ type ApplicableFactorInput = {
   allowPlaceholderFactors?: boolean | null;
   allowSystemFactors?: boolean | null;
   organizationId: string;
+  activityMetadata?: unknown;
 };
 
 type FactorMatchResult = {
@@ -99,55 +106,60 @@ export class ConversionFactorsService {
     private readonly prisma: PrismaService,
     private readonly auditLog: AuditLogService,
     private readonly activityTracking: ActivityTrackingService,
+    @Optional() private readonly legalHolds?: LegalHoldsService,
   ) {}
 
   async verifyFactor(id: string, input: FactorReviewInput) {
-    const reviewedAt = input.reviewedAt ?? new Date();
-    const existing = await this.findGovernedFactorVersion(id);
-    this.validateProductionReadiness(existing, {
-      ...input,
-      reviewedAt,
-      status: 'VERIFIED',
-    });
-
-    await this.deprecatePreviousProductionVersions(existing);
-
-    const updated = await this.prisma.factorVersion.update({
-      where: { id },
-      data: {
-        verified: true,
+    return this.prisma.$transaction(async tx => {
+      const reviewedAt = input.reviewedAt ?? new Date();
+      const existing = await this.findGovernedFactorVersion(id);
+      this.validateProductionReadiness(existing, {
+        ...input,
+        reviewedAt,
         status: 'VERIFIED',
-        reviewedBy: input.reviewedBy,
-        reviewedAt,
-        reviewNotes: input.reviewNotes ?? null,
-        approvalSource: input.approvalSource ?? existing.source.sourceAuthority,
-      },
-      include: { factor: true, source: true },
-    });
+      });
 
-    await this.prisma.factorReviewLog.create({
-      data: {
+      await this.deprecatePreviousProductionVersions(existing, tx);
+
+      const updated = await tx.factorVersion.update({
+        where: { id },
+        data: {
+          verified: true,
+          status: 'VERIFIED',
+          verificationStatus: 'VERIFIED',
+          reviewedBy: input.reviewedBy,
+          reviewedAt,
+          reviewNotes: input.reviewNotes ?? null,
+          approvalSource: input.approvalSource ?? existing.source.sourceAuthority,
+        },
+        include: { factor: true, source: true },
+      });
+
+      await tx.factorReviewLog.create({
+        data: {
+          factorVersionId: id,
+          reviewedBy: input.reviewedBy,
+          reviewStatus: 'APPROVED',
+          reviewNotes: input.reviewNotes ?? null,
+          reviewedAt,
+        },
+      });
+
+      await this.logFactorVersionChange({
+        factorId: existing.factorId,
         factorVersionId: id,
-        reviewedBy: input.reviewedBy,
-        reviewStatus: 'APPROVED',
-        reviewNotes: input.reviewNotes ?? null,
-        reviewedAt,
-      },
-    });
+        action: 'VERSION_VERIFIED',
+        oldFactorVersionId: existing.id,
+        newFactorVersionId: updated.id,
+        oldValue: existing,
+        newValue: updated,
+        reason: input.reviewNotes,
+        changedBy: input.reviewedBy,
+      }, tx);
 
-    await this.logFactorVersionChange({
-      factorId: existing.factorId,
-      factorVersionId: id,
-      action: 'VERSION_VERIFIED',
-      oldFactorVersionId: existing.id,
-      newFactorVersionId: updated.id,
-      oldValue: existing,
-      newValue: updated,
-      reason: input.reviewNotes,
-      changedBy: input.reviewedBy,
-    });
+      return updated;
 
-    return updated;
+    });
   }
 
   async approveFactor(id: string, input: FactorReviewInput) {
@@ -155,76 +167,78 @@ export class ConversionFactorsService {
   }
 
   async deprecateFactor(id: string, reason?: string, changedBy?: string) {
-    const existing = await this.findGovernedFactorVersion(id);
-    const updated = await this.prisma.factorVersion.update({
-      where: { id },
-      data: { status: 'DEPRECATED' },
-      include: { factor: true, source: true },
-    });
+    return this.prisma.$transaction(async tx => {
+      const existing = await this.findGovernedFactorVersion(id);
+      const updated = await tx.factorVersion.update({
+        where: { id },
+        data: { status: 'DEPRECATED' },
+        include: { factor: true, source: true },
+      });
 
-    await this.logFactorVersionChange({
-      factorId: existing.factorId,
-      factorVersionId: id,
-      action: 'VERSION_DEPRECATED',
-      oldFactorVersionId: existing.id,
-      newFactorVersionId: updated.id,
-      oldValue: existing,
-      newValue: updated,
-      reason,
-      changedBy,
-    });
+      await this.logFactorVersionChange({
+        factorId: existing.factorId,
+        factorVersionId: id,
+        action: 'VERSION_DEPRECATED',
+        oldFactorVersionId: existing.id,
+        newFactorVersionId: updated.id,
+        oldValue: existing,
+        newValue: updated,
+        reason,
+        changedBy,
+      }, tx);
 
-    return updated;
+      return updated;
+
+    });
   }
 
   async archiveFactor(id: string, reason?: string, changedBy?: string) {
-    const existing = await this.findGovernedFactorVersion(id);
-    const replacement = await this.prisma.factorVersion.findFirst({
-      where: {
-        id: { not: id },
+    return this.prisma.$transaction(async tx => {
+      const existing = await this.findGovernedFactorVersion(id);
+      const replacement = await tx.factorVersion.findFirst({
+        where: {
+          id: { not: id },
+          factorId: existing.factorId,
+          inputUnit: existing.inputUnit,
+          jurisdictionCountry: existing.jurisdictionCountry,
+          jurisdictionRegion: existing.jurisdictionRegion,
+          factorYear: existing.factorYear,
+          status: { in: ['OFFICIAL', 'VERIFIED'] },
+        },
+      });
+
+      if (!replacement && ['OFFICIAL', 'VERIFIED'].includes(existing.status)) {
+        throw new BadRequestException(
+          'Cannot archive the latest active factor version unless another active version replaces it.',
+        );
+      }
+
+      const updated = await tx.factorVersion.update({
+        where: { id },
+        data: { status: 'ARCHIVED' },
+        include: { factor: true, source: true },
+      });
+
+      await this.logFactorVersionChange({
         factorId: existing.factorId,
-        inputUnit: existing.inputUnit,
-        jurisdictionCountry: existing.jurisdictionCountry,
-        jurisdictionRegion: existing.jurisdictionRegion,
-        factorYear: existing.factorYear,
-        status: { in: ['OFFICIAL', 'VERIFIED'] },
-      },
+        factorVersionId: id,
+        action: 'VERSION_ARCHIVED',
+        oldFactorVersionId: existing.id,
+        newFactorVersionId: updated.id,
+        oldValue: existing,
+        newValue: updated,
+        reason,
+        changedBy,
+      }, tx);
+
+      return updated;
+
     });
-
-    if (!replacement && ['OFFICIAL', 'VERIFIED'].includes(existing.status)) {
-      throw new BadRequestException(
-        'Cannot archive the latest active factor version unless another active version replaces it.',
-      );
-    }
-
-    const updated = await this.prisma.factorVersion.update({
-      where: { id },
-      data: { status: 'ARCHIVED' },
-      include: { factor: true, source: true },
-    });
-
-    await this.logFactorVersionChange({
-      factorId: existing.factorId,
-      factorVersionId: id,
-      action: 'VERSION_ARCHIVED',
-      oldFactorVersionId: existing.id,
-      newFactorVersionId: updated.id,
-      oldValue: existing,
-      newValue: updated,
-      reason,
-      changedBy,
-    });
-
-    return updated;
   }
 
   async isProductionReady(id: string) {
     const version = await this.findGovernedFactorVersion(id);
     return this.isProductionReadyVersion(version);
-  }
-
-  isOfficialSource(sourceAuthority?: string | null) {
-    return isOfficialSourceAuthority(sourceAuthority);
   }
 
   async getFactorVersions(factorId: string, includeArchived = true) {
@@ -255,11 +269,11 @@ export class ConversionFactorsService {
     return this.toFactorVersionDto(version);
   }
 
-  async getFactorVersionUsage(id: string) {
+  async getFactorVersionUsage(id: string, scope: FactorAccessScope) {
     await this.findGovernedFactorVersion(id);
 
     const metricResults = await this.prisma.metricResult.findMany({
-      where: { factorVersionId: id },
+      where: { factorVersionId: id, ...('organizationId' in scope ? { organizationId: scope.organizationId } : {}) },
       select: {
         id: true,
         organizationId: true,
@@ -284,11 +298,11 @@ export class ConversionFactorsService {
     };
   }
 
-  async getFactorHistory(factorId: string) {
+  async getFactorHistory(factorId: string, scope: FactorAccessScope) {
     await this.ensureFactorExists(factorId);
 
     const logs = await this.prisma.factorChangeLog.findMany({
-      where: { factorId },
+      where: { factorId, ...('organizationId' in scope ? { changedByUser: { organizationId: scope.organizationId } } : {}) },
       include: {
         factorVersion: true,
         oldFactorVersion: true,
@@ -309,73 +323,76 @@ export class ConversionFactorsService {
     reason?: string,
     changedBy?: string,
   ) {
-    const factor = await this.ensureFactorExists(factorId);
-    const previous = await this.prisma.factorVersion.findFirst({
-      where: { factorId },
-      include: { factor: true, source: true },
-      orderBy: [{ factorYear: 'desc' }, { createdAt: 'desc' }],
-    });
+    return this.prisma.$transaction(async tx => {
+      const factor = await this.ensureFactorExists(factorId);
+      const previous = await tx.factorVersion.findFirst({
+        where: { factorId },
+        include: { factor: true, source: true },
+        orderBy: [{ factorYear: 'desc' }, { createdAt: 'desc' }],
+      });
 
-    if (!previous && (!data.factorValue || !data.inputUnit || !data.resultUnit || !data.sourceId)) {
-      throw new BadRequestException(
-        'factorValue, inputUnit, resultUnit, and sourceId are required for the first factor version.',
-      );
-    }
+      if (!previous && (!data.factorValue || !data.inputUnit || !data.resultUnit || !data.sourceId)) {
+        throw new BadRequestException(
+          'factorValue, inputUnit, resultUnit, and sourceId are required for the first factor version.',
+        );
+      }
 
-    const sourceId = data.sourceId ?? previous?.sourceId;
-    if (!sourceId) {
-      throw new BadRequestException('Source is required for a factor version.');
-    }
-    await this.ensureSourceExists(sourceId);
+      const sourceId = data.sourceId ?? previous?.sourceId;
+      if (!sourceId) {
+        throw new BadRequestException('Source is required for a factor version.');
+      }
+      await this.ensureSourceExists(sourceId);
 
-    const factorYear = data.factorYear ?? previous?.factorYear ?? null;
-    const nextVersion = data.version ?? (await this.nextVersionLabel(factorId, factorYear));
+      const factorYear = data.factorYear ?? previous?.factorYear ?? null;
+      const nextVersion = data.version ?? (await this.nextVersionLabel(factorId, factorYear));
 
-    const created = await this.prisma.factorVersion.create({
-      data: {
+      const created = await tx.factorVersion.create({
+        data: {
+          factorId,
+          version: nextVersion,
+          factorValue: new Prisma.Decimal(data.factorValue ?? Number(previous?.factorValue)),
+          inputUnit: data.inputUnit ?? previous?.inputUnit ?? '',
+          resultUnit: data.resultUnit ?? previous?.resultUnit ?? '',
+          jurisdictionCountry: data.jurisdictionCountry ?? previous?.jurisdictionCountry ?? null,
+          jurisdictionRegion: data.jurisdictionRegion ?? previous?.jurisdictionRegion ?? null,
+          factorYear,
+          effectiveFrom: parseOptionalDate(data.effectiveFrom) ?? previous?.effectiveFrom ?? null,
+          effectiveTo: parseOptionalDate(data.effectiveTo) ?? previous?.effectiveTo ?? null,
+          status: 'DRAFT',
+          confidenceLevel: data.confidenceLevel ?? previous?.confidenceLevel ?? 'DEMO',
+          methodology: data.methodology ?? previous?.methodology ?? null,
+          applicability: data.applicability ?? previous?.applicability ?? null,
+          emissionBasis: data.emissionBasis ?? previous?.emissionBasis ?? null,
+          methodologyProvenance: (data.methodologyProvenance ?? previous?.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue,
+          verificationStatus: data.verificationStatus ?? previous?.verificationStatus ?? null,
+          verified: false,
+          sourceId,
+          sourcePage: data.sourcePage ?? previous?.sourcePage ?? null,
+          sourceTable: data.sourceTable ?? previous?.sourceTable ?? null,
+          sourceSection: data.sourceSection ?? previous?.sourceSection ?? null,
+          sourceRow: data.sourceRow ?? previous?.sourceRow ?? null,
+          sourceColumn: data.sourceColumn ?? previous?.sourceColumn ?? null,
+          citationText: data.citationText ?? previous?.citationText ?? null,
+          notes: data.notes ?? previous?.notes ?? null,
+        },
+        include: { factor: true, source: true },
+      });
+
+      await this.logFactorVersionChange({
         factorId,
-        version: nextVersion,
-        factorValue: new Prisma.Decimal(data.factorValue ?? Number(previous?.factorValue)),
-        inputUnit: data.inputUnit ?? previous?.inputUnit ?? '',
-        resultUnit: data.resultUnit ?? previous?.resultUnit ?? '',
-        jurisdictionCountry: data.jurisdictionCountry ?? previous?.jurisdictionCountry ?? null,
-        jurisdictionRegion: data.jurisdictionRegion ?? previous?.jurisdictionRegion ?? null,
-        factorYear,
-        effectiveFrom: parseOptionalDate(data.effectiveFrom) ?? previous?.effectiveFrom ?? null,
-        effectiveTo: parseOptionalDate(data.effectiveTo) ?? previous?.effectiveTo ?? null,
-        status: 'DRAFT',
-        confidenceLevel: data.confidenceLevel ?? previous?.confidenceLevel ?? 'DEMO',
-        methodology: data.methodology ?? previous?.methodology ?? null,
-        applicability: data.applicability ?? previous?.applicability ?? null,
-        emissionBasis: data.emissionBasis ?? previous?.emissionBasis ?? null,
-        methodologyProvenance: (data.methodologyProvenance ?? previous?.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue,
-        verificationStatus: data.verificationStatus ?? previous?.verificationStatus ?? null,
-        verified: false,
-        sourceId,
-        sourcePage: data.sourcePage ?? previous?.sourcePage ?? null,
-        sourceTable: data.sourceTable ?? previous?.sourceTable ?? null,
-        sourceSection: data.sourceSection ?? previous?.sourceSection ?? null,
-        sourceRow: data.sourceRow ?? previous?.sourceRow ?? null,
-        sourceColumn: data.sourceColumn ?? previous?.sourceColumn ?? null,
-        citationText: data.citationText ?? previous?.citationText ?? null,
-        notes: data.notes ?? previous?.notes ?? null,
-      },
-      include: { factor: true, source: true },
-    });
+        factorVersionId: created.id,
+        oldFactorVersionId: previous?.id,
+        newFactorVersionId: created.id,
+        action: inferVersionCreateAction(previous, created),
+        oldValue: previous,
+        newValue: created,
+        reason,
+        changedBy,
+      }, tx);
 
-    await this.logFactorVersionChange({
-      factorId,
-      factorVersionId: created.id,
-      oldFactorVersionId: previous?.id,
-      newFactorVersionId: created.id,
-      action: inferVersionCreateAction(previous, created),
-      oldValue: previous,
-      newValue: created,
-      reason,
-      changedBy,
-    });
+      return this.toFactorVersionDto(created, factor.displayName);
 
-    return this.toFactorVersionDto(created, factor.displayName);
+    });
   }
 
   async updateDraftFactorVersion(
@@ -384,56 +401,59 @@ export class ConversionFactorsService {
     reason?: string,
     changedBy?: string,
   ) {
-    const existing = await this.findGovernedFactorVersion(id);
-    this.ensureDraftEditable(existing);
+    return this.prisma.$transaction(async tx => {
+      const existing = await this.findGovernedFactorVersion(id);
+      this.ensureDraftEditable(existing);
 
-    if (dto.sourceId !== undefined) {
-      await this.ensureSourceExists(dto.sourceId);
-    }
+      if (dto.sourceId !== undefined) {
+        await this.ensureSourceExists(dto.sourceId);
+      }
 
-    const updated = await this.prisma.factorVersion.update({
-      where: { id },
-      data: {
-        ...(dto.version !== undefined ? { version: dto.version } : {}),
-        ...(dto.factorValue !== undefined ? { factorValue: new Prisma.Decimal(dto.factorValue) } : {}),
-        ...(dto.inputUnit !== undefined ? { inputUnit: dto.inputUnit } : {}),
-        ...(dto.resultUnit !== undefined ? { resultUnit: dto.resultUnit } : {}),
-        ...(dto.applicability !== undefined ? { applicability: dto.applicability } : {}),
-        ...(dto.emissionBasis !== undefined ? { emissionBasis: dto.emissionBasis } : {}),
-        ...(dto.methodologyProvenance !== undefined ? { methodologyProvenance: (dto.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue } : {}),
-        ...(dto.jurisdictionCountry !== undefined ? { jurisdictionCountry: dto.jurisdictionCountry || null } : {}),
-        ...(dto.jurisdictionRegion !== undefined ? { jurisdictionRegion: dto.jurisdictionRegion || null } : {}),
-        ...(dto.factorYear !== undefined ? { factorYear: dto.factorYear ?? null } : {}),
-        ...(dto.effectiveFrom !== undefined ? { effectiveFrom: parseOptionalDate(dto.effectiveFrom) } : {}),
-        ...(dto.effectiveTo !== undefined ? { effectiveTo: parseOptionalDate(dto.effectiveTo) } : {}),
-        ...(dto.confidenceLevel !== undefined ? { confidenceLevel: dto.confidenceLevel } : {}),
-        ...(dto.methodology !== undefined ? { methodology: dto.methodology || null } : {}),
-        ...(dto.verificationStatus !== undefined ? { verificationStatus: dto.verificationStatus || null } : {}),
-        ...(dto.sourceId !== undefined ? { sourceId: dto.sourceId } : {}),
-        ...(dto.sourcePage !== undefined ? { sourcePage: dto.sourcePage || null } : {}),
-        ...(dto.sourceTable !== undefined ? { sourceTable: dto.sourceTable || null } : {}),
-        ...(dto.sourceSection !== undefined ? { sourceSection: dto.sourceSection || null } : {}),
-        ...(dto.sourceRow !== undefined ? { sourceRow: dto.sourceRow || null } : {}),
-        ...(dto.sourceColumn !== undefined ? { sourceColumn: dto.sourceColumn || null } : {}),
-        ...(dto.citationText !== undefined ? { citationText: dto.citationText || null } : {}),
-        ...(dto.notes !== undefined ? { notes: dto.notes || null } : {}),
-      },
-      include: { factor: true, source: true },
+      const updated = await tx.factorVersion.update({
+        where: { id },
+        data: {
+          ...(dto.version !== undefined ? { version: dto.version } : {}),
+          ...(dto.factorValue !== undefined ? { factorValue: new Prisma.Decimal(dto.factorValue) } : {}),
+          ...(dto.inputUnit !== undefined ? { inputUnit: dto.inputUnit } : {}),
+          ...(dto.resultUnit !== undefined ? { resultUnit: dto.resultUnit } : {}),
+          ...(dto.applicability !== undefined ? { applicability: dto.applicability } : {}),
+          ...(dto.emissionBasis !== undefined ? { emissionBasis: dto.emissionBasis } : {}),
+          ...(dto.methodologyProvenance !== undefined ? { methodologyProvenance: (dto.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue } : {}),
+          ...(dto.jurisdictionCountry !== undefined ? { jurisdictionCountry: dto.jurisdictionCountry || null } : {}),
+          ...(dto.jurisdictionRegion !== undefined ? { jurisdictionRegion: dto.jurisdictionRegion || null } : {}),
+          ...(dto.factorYear !== undefined ? { factorYear: dto.factorYear ?? null } : {}),
+          ...(dto.effectiveFrom !== undefined ? { effectiveFrom: parseOptionalDate(dto.effectiveFrom) } : {}),
+          ...(dto.effectiveTo !== undefined ? { effectiveTo: parseOptionalDate(dto.effectiveTo) } : {}),
+          ...(dto.confidenceLevel !== undefined ? { confidenceLevel: dto.confidenceLevel } : {}),
+          ...(dto.methodology !== undefined ? { methodology: dto.methodology || null } : {}),
+          ...(dto.verificationStatus !== undefined ? { verificationStatus: dto.verificationStatus || null } : {}),
+          ...(dto.sourceId !== undefined ? { sourceId: dto.sourceId } : {}),
+          ...(dto.sourcePage !== undefined ? { sourcePage: dto.sourcePage || null } : {}),
+          ...(dto.sourceTable !== undefined ? { sourceTable: dto.sourceTable || null } : {}),
+          ...(dto.sourceSection !== undefined ? { sourceSection: dto.sourceSection || null } : {}),
+          ...(dto.sourceRow !== undefined ? { sourceRow: dto.sourceRow || null } : {}),
+          ...(dto.sourceColumn !== undefined ? { sourceColumn: dto.sourceColumn || null } : {}),
+          ...(dto.citationText !== undefined ? { citationText: dto.citationText || null } : {}),
+          ...(dto.notes !== undefined ? { notes: dto.notes || null } : {}),
+        },
+        include: { factor: true, source: true },
+      });
+
+      await this.logFactorVersionChange({
+        factorId: existing.factorId,
+        factorVersionId: id,
+        oldFactorVersionId: existing.id,
+        newFactorVersionId: updated.id,
+        action: inferDraftUpdateAction(existing, updated),
+        oldValue: existing,
+        newValue: updated,
+        reason,
+        changedBy,
+      }, tx);
+
+      return this.toFactorVersionDto(updated);
+
     });
-
-    await this.logFactorVersionChange({
-      factorId: existing.factorId,
-      factorVersionId: id,
-      oldFactorVersionId: existing.id,
-      newFactorVersionId: updated.id,
-      action: inferDraftUpdateAction(existing, updated),
-      oldValue: existing,
-      newValue: updated,
-      reason,
-      changedBy,
-    });
-
-    return this.toFactorVersionDto(updated);
   }
 
   async getApplicableFactor(input: ApplicableFactorInput): Promise<ApplicableFactor> {
@@ -442,7 +462,11 @@ export class ConversionFactorsService {
     const recordYear = input.recordYear ?? input.factorYear ?? inferYear(input.recordDate);
     const country = normalizeJurisdictionCountry(input.jurisdictionCountry) ?? 'Canada';
     const region = normalizeJurisdictionRegion(input.jurisdictionRegion);
-    const allowPlaceholderFactors = Boolean(input.allowPlaceholderFactors ?? input.allowDemoFactors);
+    // Caller-supplied flags cannot elevate a normal workspace into demo mode.
+    const organization = await this.prisma.organization.findUniqueOrThrow({ where: { id: input.organizationId } });
+    const allowPlaceholderFactors = organization.allowDemoFactorsForCalculations === true &&
+      (input.allowPlaceholderFactors ?? input.allowDemoFactors ?? true);
+    const policy = { organizationId: input.organizationId, allowDemoFactorsForCalculations: allowPlaceholderFactors };
     const allowSystemFactors = input.allowSystemFactors !== false;
 
     if (!normalizedInputUnit || isNumericUnit(normalizedInputUnit)) {
@@ -471,6 +495,14 @@ export class ConversionFactorsService {
       });
     }
 
+    if (activityType === 'ELECTRICITY' && !recordYear) {
+      return noApplicableFactor({
+        status: 'NO_MATCH',
+        matchedBy: 'NO_MATCH',
+        message: 'Electricity requires a defensible activity year and an approved exact-year factor.',
+      });
+    }
+
     const legacyFactors = await this.prisma.conversionFactor.findMany({
       where: {
         type: 'EMISSION',
@@ -485,9 +517,9 @@ export class ConversionFactorsService {
       ],
     });
 
-    const legacyMatches = legacyFactors.filter(isInventoryFactorEligible).filter(
+    const legacyMatches = legacyFactors.filter(isInventoryFactorEligible).filter((factor) => isFactorAllowedForWorkspace(factor, policy)).filter(
       (factor) => normalizeUnit(factor.unit) === normalizedInputUnit,
-    );
+    ).filter((factor) => airTravelFactorMatchesRoute(activityType, input.activityMetadata, factor));
     const organizationCustom = legacyMatches.find(
       (factor) =>
         factor.organizationId === input.organizationId &&
@@ -545,6 +577,7 @@ export class ConversionFactorsService {
 
     const governedCandidates = governedVersions
       .filter(isInventoryFactorEligible)
+      .filter((version) => isFactorAllowedForWorkspace(version, policy))
       .filter((version) => !['DEPRECATED', 'ARCHIVED'].includes(version.status))
       .filter((version) => version.source?.isActive !== false)
       .filter((version) =>
@@ -552,6 +585,7 @@ export class ConversionFactorsService {
         (allowPlaceholderFactors && version.confidenceLevel === 'DEMO'),
       )
       .filter((version) => normalizeUnit(version.inputUnit) === normalizedInputUnit)
+      .filter((version) => airTravelFactorMatchesRoute(activityType, input.activityMetadata, version))
       .filter((version) => countryMatches(version.jurisdictionCountry, country));
 
     const exactRegionYear = governedCandidates
@@ -581,7 +615,7 @@ export class ConversionFactorsService {
       });
     }
 
-    const priorYear = governedCandidates
+    const priorYear = activityType === 'ELECTRICITY' ? undefined : governedCandidates
       .filter((version) => typeof version.factorYear === 'number' && Number(version.factorYear) < Number(recordYear))
       .filter((version) =>
         regionMatchesExactly(version.jurisdictionRegion, region) ||
@@ -660,52 +694,55 @@ export class ConversionFactorsService {
   async create(organizationId: string, dto: CreateConversionFactorDto, userId?: string) {
     this.validateDateRange(dto.effectiveFrom, dto.effectiveTo);
 
-    const created = await this.prisma.conversionFactor.create({
-      data: {
+    const created = await this.prisma.$transaction(async tx => {
+      const created = await tx.conversionFactor.create({
+        data: {
+          organizationId,
+          isSystemDefault: false,
+          name: dto.name,
+          type: dto.type as FactorType,
+          activityType: dto.activityType
+            ? (dto.activityType as ActivityType)
+            : null,
+          jurisdiction: dto.jurisdiction ?? null,
+          region: dto.region ?? null,
+          country: dto.country ?? null,
+          unit: dto.unit,
+          factorValue: new Prisma.Decimal(dto.factorValue),
+          resultUnit: dto.resultUnit,
+          sourceName: dto.sourceName ?? null,
+          sourceReference: dto.sourceReference ?? null,
+          sourceAuthority: dto.sourceAuthority ?? null,
+          sourceDocument: dto.sourceDocument ?? null,
+          sourceYear: dto.sourceYear ?? null,
+          sourceUrl: dto.sourceUrl ?? null,
+          methodology: dto.methodology ?? null,
+          applicability: dto.applicability ?? null,
+          emissionBasis: dto.emissionBasis ?? null,
+          methodologyProvenance: (dto.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue,
+          confidenceLevel: dto.confidenceLevel ?? null,
+          verificationStatus: dto.verificationStatus ?? null,
+          verified: dto.verified ?? false,
+          notes: dto.notes ?? null,
+          effectiveFrom: dto.effectiveFrom ? new Date(dto.effectiveFrom) : null,
+          effectiveTo: dto.effectiveTo ? new Date(dto.effectiveTo) : null,
+          isDefault: dto.isDefault ?? false,
+        },
+      });
+
+      await this.auditLog.log({
         organizationId,
-        isSystemDefault: false,
-        name: dto.name,
-        type: dto.type as FactorType,
-        activityType: dto.activityType
-          ? (dto.activityType as ActivityType)
-          : null,
-        jurisdiction: dto.jurisdiction ?? null,
-        region: dto.region ?? null,
-        country: dto.country ?? null,
-        unit: dto.unit,
-        factorValue: new Prisma.Decimal(dto.factorValue),
-        resultUnit: dto.resultUnit,
-        sourceName: dto.sourceName ?? null,
-        sourceReference: dto.sourceReference ?? null,
-        sourceAuthority: dto.sourceAuthority ?? null,
-        sourceDocument: dto.sourceDocument ?? null,
-        sourceYear: dto.sourceYear ?? null,
-        sourceUrl: dto.sourceUrl ?? null,
-        methodology: dto.methodology ?? null,
-        applicability: dto.applicability ?? null,
-        emissionBasis: dto.emissionBasis ?? null,
-        methodologyProvenance: (dto.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue,
-        confidenceLevel: dto.confidenceLevel ?? null,
-        verificationStatus: dto.verificationStatus ?? null,
-        verified: dto.verified ?? false,
-        notes: dto.notes ?? null,
-        effectiveFrom: dto.effectiveFrom ? new Date(dto.effectiveFrom) : null,
-        effectiveTo: dto.effectiveTo ? new Date(dto.effectiveTo) : null,
-        isDefault: dto.isDefault ?? false,
-      },
+        userId,
+        action: 'CREATE_CONVERSION_FACTOR',
+        entityType: 'ConversionFactor',
+        entityId: created.id,
+        description: `Created conversion factor ${created.name}`,
+        newValue: created,
+      }, tx);
+      return created;
     });
 
-    await this.auditLog.log({
-      organizationId,
-      userId,
-      action: 'CREATE_CONVERSION_FACTOR',
-      entityType: 'ConversionFactor',
-      entityId: created.id,
-      description: `Created conversion factor ${created.name}`,
-      newValue: created,
-    });
-
-    await this.activityTracking.track({
+    await trackOptionalActivity(this.activityTracking, {
       organizationId,
       userId,
       eventName: 'CONVERSION_FACTOR_CREATED',
@@ -802,6 +839,45 @@ export class ConversionFactorsService {
     };
   }
 
+  async findAllCustomerEligible(organizationId: string, query: ConversionFactorQueryDto) {
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const candidates = await this.prisma.conversionFactor.findMany({
+      where: this.customerFactorWhere(organizationId, query),
+      orderBy: [
+        { isSystemDefault: 'asc' },
+        { isDefault: 'desc' },
+        { createdAt: 'desc' },
+      ],
+    });
+    const approved = candidates.filter(isInventoryFactorEligible);
+    const skip = (page - 1) * pageSize;
+
+    return {
+      items: approved.slice(skip, skip + pageSize),
+      page,
+      pageSize,
+      total: approved.length,
+      totalPages: Math.ceil(approved.length / pageSize),
+    };
+  }
+
+  async findCustomerMethodology() {
+    const candidates = await this.prisma.conversionFactor.findMany({
+      where: { isSystemDefault: true },
+      orderBy: [
+        { activityType: 'asc' },
+        { sourceYear: 'desc' },
+        { name: 'asc' },
+      ],
+    });
+    const items = candidates
+      .filter(isInventoryFactorEligible)
+      .map((factor) => this.toCustomerMethodologyDto(factor));
+
+    return { items, total: items.length };
+  }
+
   async findOne(organizationId: string, id: string) {
     const factor = await this.prisma.conversionFactor.findFirst({
       where: {
@@ -820,93 +896,199 @@ export class ConversionFactorsService {
     return factor;
   }
 
+  async findOneCustomerEligible(organizationId: string, id: string) {
+    const factor = await this.findOne(organizationId, id);
+    if (!isInventoryFactorEligible(factor)) {
+      throw new NotFoundException(`ConversionFactor ${id} not found.`);
+    }
+    return factor;
+  }
+
+  private customerFactorWhere(
+    organizationId: string,
+    query: ConversionFactorQueryDto,
+  ): Prisma.ConversionFactorWhereInput {
+    return {
+      OR: [{ isSystemDefault: true }, { organizationId }],
+      ...(query.type ? { type: query.type as FactorType } : {}),
+      ...(query.activityType ? { activityType: query.activityType as ActivityType } : {}),
+      ...(query.jurisdiction
+        ? { jurisdiction: { contains: query.jurisdiction, mode: 'insensitive' as const } }
+        : {}),
+      ...(query.sourceYear ? { sourceYear: query.sourceYear } : {}),
+      ...(query.search
+        ? {
+            AND: [{
+              OR: [
+                { name: { contains: query.search, mode: 'insensitive' as const } },
+                { unit: { contains: query.search, mode: 'insensitive' as const } },
+                { resultUnit: { contains: query.search, mode: 'insensitive' as const } },
+                { sourceName: { contains: query.search, mode: 'insensitive' as const } },
+                { sourceReference: { contains: query.search, mode: 'insensitive' as const } },
+                { sourceAuthority: { contains: query.search, mode: 'insensitive' as const } },
+                { jurisdiction: { contains: query.search, mode: 'insensitive' as const } },
+                { region: { contains: query.search, mode: 'insensitive' as const } },
+                { country: { contains: query.search, mode: 'insensitive' as const } },
+              ],
+            }],
+          }
+        : {}),
+    };
+  }
+
+  private toCustomerMethodologyDto(factor: {
+    activityType: ActivityType | null;
+    name: string;
+    country: string | null;
+    region: string | null;
+    jurisdiction: string | null;
+    unit: string;
+    factorValue: Prisma.Decimal;
+    resultUnit: string;
+    sourceAuthority: string | null;
+    sourceName: string | null;
+    sourceDocument: string | null;
+    sourceUrl: string | null;
+    sourceYear: number | null;
+    methodology: string | null;
+    methodologyProvenance: Prisma.JsonValue | null;
+    notes: string | null;
+  }) {
+    const provenance = factor.methodologyProvenance &&
+      typeof factor.methodologyProvenance === 'object' &&
+      !Array.isArray(factor.methodologyProvenance)
+      ? factor.methodologyProvenance as Record<string, unknown>
+      : {};
+    const activityType = String(factor.activityType ?? '');
+    const haulCategory = String(provenance.haulCategory ?? '').toUpperCase();
+    const sourceLabel = /environmental protection agency|\bepa\b/i.test(
+      `${factor.sourceAuthority ?? ''} ${factor.sourceName ?? ''}`,
+    ) ? 'EPA' : String(factor.sourceAuthority ?? factor.sourceName ?? 'Published source').trim();
+    const applicabilityYear = Number(provenance.factorYear ?? factor.sourceYear) || null;
+    const haulLabel = ['SHORT', 'MEDIUM', 'LONG'].includes(haulCategory)
+      ? `${haulCategory[0]}${haulCategory.slice(1).toLowerCase()} haul`
+      : null;
+    const displayName = activityType === 'AIR_TRAVEL' && haulLabel
+      ? `Air travel — ${haulLabel} — ${sourceLabel} ${applicabilityYear ?? ''}`.trim()
+      : activityType === 'NATURAL_GAS'
+        ? `${factor.name} — ${factor.unit}`
+        : factor.name;
+    const scope2Method = String(provenance.scope2AccountingMethod ?? '').toUpperCase();
+    const accountingBasis = scope2Method === 'LOCATION_BASED'
+      ? 'Scope 2 — Location-based'
+      : ['GASOLINE', 'DIESEL', 'NATURAL_GAS'].includes(activityType)
+        ? 'Scope 1 — Direct combustion'
+        : ['AIR_TRAVEL', 'HOTEL'].includes(activityType)
+          ? 'Scope 3 — Business travel'
+          : 'Direct CO2e';
+
+    return {
+      activityType,
+      displayName,
+      geography: factor.jurisdiction ?? factor.region ?? factor.country ?? 'Canada',
+      applicabilityYear,
+      factorValue: Number(factor.factorValue),
+      inputUnit: factor.unit,
+      resultUnit: factor.resultUnit,
+      source: [sourceLabel, factor.sourceDocument].filter(Boolean).join(' — '),
+      sourceUrl: factor.sourceUrl,
+      methodology: factor.methodology ?? 'Approved CarbonLite methodology.',
+      accountingBasis,
+      assumptions: factor.notes,
+      status: 'Approved' as const,
+    };
+  }
+
   async update(organizationId: string, id: string, dto: UpdateConversionFactorDto, userId?: string) {
     const existing = await this.ensureEditable(organizationId, id);
     this.validateDateRange(dto.effectiveFrom, dto.effectiveTo);
 
-    const updated = await this.prisma.conversionFactor.update({
-      where: { id },
-      data: {
-        ...(dto.name !== undefined ? { name: dto.name } : {}),
-        ...(dto.type !== undefined ? { type: dto.type as FactorType } : {}),
-        ...(dto.activityType !== undefined
-          ? {
+    const updated = await this.prisma.$transaction(async tx => {
+      const updated = await tx.conversionFactor.update({
+        where: { id },
+        data: {
+          ...(dto.name !== undefined ? { name: dto.name } : {}),
+          ...(dto.type !== undefined ? { type: dto.type as FactorType } : {}),
+          ...(dto.activityType !== undefined
+            ? {
               activityType: dto.activityType
                 ? (dto.activityType as ActivityType)
                 : null,
             }
-          : {}),
-        ...(dto.jurisdiction !== undefined
-          ? { jurisdiction: dto.jurisdiction || null }
-          : {}),
-        ...(dto.region !== undefined ? { region: dto.region || null } : {}),
-        ...(dto.country !== undefined ? { country: dto.country || null } : {}),
-        ...(dto.unit !== undefined ? { unit: dto.unit } : {}),
-        ...(dto.factorValue !== undefined
-          ? { factorValue: new Prisma.Decimal(dto.factorValue) }
-          : {}),
-        ...(dto.resultUnit !== undefined ? { resultUnit: dto.resultUnit } : {}),
-        ...(dto.applicability !== undefined ? { applicability: dto.applicability } : {}),
-        ...(dto.emissionBasis !== undefined ? { emissionBasis: dto.emissionBasis } : {}),
-        ...(dto.methodologyProvenance !== undefined ? { methodologyProvenance: (dto.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue } : {}),
-        ...(dto.sourceName !== undefined
-          ? { sourceName: dto.sourceName || null }
-          : {}),
-        ...(dto.sourceReference !== undefined
-          ? { sourceReference: dto.sourceReference || null }
-          : {}),
-        ...(dto.sourceAuthority !== undefined
-          ? { sourceAuthority: dto.sourceAuthority || null }
-          : {}),
-        ...(dto.sourceDocument !== undefined
-          ? { sourceDocument: dto.sourceDocument || null }
-          : {}),
-        ...(dto.sourceYear !== undefined
-          ? { sourceYear: dto.sourceYear ?? null }
-          : {}),
-        ...(dto.sourceUrl !== undefined
-          ? { sourceUrl: dto.sourceUrl || null }
-          : {}),
-        ...(dto.methodology !== undefined
-          ? { methodology: dto.methodology || null }
-          : {}),
-        ...(dto.confidenceLevel !== undefined
-          ? { confidenceLevel: dto.confidenceLevel || null }
-          : {}),
-        ...(dto.verificationStatus !== undefined
-          ? { verificationStatus: dto.verificationStatus || null }
-          : {}),
-        ...(dto.verified !== undefined ? { verified: dto.verified } : {}),
-        ...(dto.notes !== undefined ? { notes: dto.notes || null } : {}),
-        ...(dto.effectiveFrom !== undefined
-          ? {
+            : {}),
+          ...(dto.jurisdiction !== undefined
+            ? { jurisdiction: dto.jurisdiction || null }
+            : {}),
+          ...(dto.region !== undefined ? { region: dto.region || null } : {}),
+          ...(dto.country !== undefined ? { country: dto.country || null } : {}),
+          ...(dto.unit !== undefined ? { unit: dto.unit } : {}),
+          ...(dto.factorValue !== undefined
+            ? { factorValue: new Prisma.Decimal(dto.factorValue) }
+            : {}),
+          ...(dto.resultUnit !== undefined ? { resultUnit: dto.resultUnit } : {}),
+          ...(dto.applicability !== undefined ? { applicability: dto.applicability } : {}),
+          ...(dto.emissionBasis !== undefined ? { emissionBasis: dto.emissionBasis } : {}),
+          ...(dto.methodologyProvenance !== undefined ? { methodologyProvenance: (dto.methodologyProvenance ?? Prisma.DbNull) as Prisma.InputJsonValue } : {}),
+          ...(dto.sourceName !== undefined
+            ? { sourceName: dto.sourceName || null }
+            : {}),
+          ...(dto.sourceReference !== undefined
+            ? { sourceReference: dto.sourceReference || null }
+            : {}),
+          ...(dto.sourceAuthority !== undefined
+            ? { sourceAuthority: dto.sourceAuthority || null }
+            : {}),
+          ...(dto.sourceDocument !== undefined
+            ? { sourceDocument: dto.sourceDocument || null }
+            : {}),
+          ...(dto.sourceYear !== undefined
+            ? { sourceYear: dto.sourceYear ?? null }
+            : {}),
+          ...(dto.sourceUrl !== undefined
+            ? { sourceUrl: dto.sourceUrl || null }
+            : {}),
+          ...(dto.methodology !== undefined
+            ? { methodology: dto.methodology || null }
+            : {}),
+          ...(dto.confidenceLevel !== undefined
+            ? { confidenceLevel: dto.confidenceLevel || null }
+            : {}),
+          ...(dto.verificationStatus !== undefined
+            ? { verificationStatus: dto.verificationStatus || null }
+            : {}),
+          ...(dto.verified !== undefined ? { verified: dto.verified } : {}),
+          ...(dto.notes !== undefined ? { notes: dto.notes || null } : {}),
+          ...(dto.effectiveFrom !== undefined
+            ? {
               effectiveFrom: dto.effectiveFrom
                 ? new Date(dto.effectiveFrom)
                 : null,
             }
-          : {}),
-        ...(dto.effectiveTo !== undefined
-          ? {
+            : {}),
+          ...(dto.effectiveTo !== undefined
+            ? {
               effectiveTo: dto.effectiveTo ? new Date(dto.effectiveTo) : null,
             }
-          : {}),
-        ...(dto.isDefault !== undefined ? { isDefault: dto.isDefault } : {}),
-        isSystemDefault: false,
-      },
+            : {}),
+          ...(dto.isDefault !== undefined ? { isDefault: dto.isDefault } : {}),
+          isSystemDefault: false,
+        },
+      });
+
+      await this.auditLog.log({
+        organizationId,
+        userId,
+        action: 'UPDATE_CONVERSION_FACTOR',
+        entityType: 'ConversionFactor',
+        entityId: id,
+        description: `Updated conversion factor ${updated.name}`,
+        oldValue: existing,
+        newValue: updated,
+      }, tx);
+      return updated;
     });
 
-    await this.auditLog.log({
-      organizationId,
-      userId,
-      action: 'UPDATE_CONVERSION_FACTOR',
-      entityType: 'ConversionFactor',
-      entityId: id,
-      description: `Updated conversion factor ${updated.name}`,
-      oldValue: existing,
-      newValue: updated,
-    });
-
-    await this.activityTracking.track({
+    await trackOptionalActivity(this.activityTracking, {
       organizationId,
       userId,
       eventName: 'CONVERSION_FACTOR_UPDATED',
@@ -923,23 +1105,39 @@ export class ConversionFactorsService {
   }
 
   async remove(organizationId: string, id: string, userId?: string) {
-    const existing = await this.ensureEditable(organizationId, id);
-
-    await this.prisma.conversionFactor.delete({
-      where: { id },
-    });
-
-    await this.auditLog.log({
+    const existing = await this.holdGuard.withDeletionGuard({
       organizationId,
-      userId,
-      action: 'DELETE_CONVERSION_FACTOR',
-      entityType: 'ConversionFactor',
-      entityId: id,
-      description: `Deleted conversion factor ${existing.name}`,
-      oldValue: existing,
+      operation: 'DELETE_CUSTOM_FACTOR',
+      actorUserId: userId,
+      factorIds: [id],
+    }, async tx => {
+      const existing = await tx.conversionFactor.findFirst({
+        where: { id, OR: [{ isSystemDefault: true }, { organizationId }] },
+      });
+      if (!existing) throw new NotFoundException(`ConversionFactor ${id} not found.`);
+      if (existing.isSystemDefault) {
+        throw new ForbiddenException('System default factors cannot be modified.');
+      }
+      if (existing.organizationId !== organizationId) {
+        throw new NotFoundException(`ConversionFactor ${id} not found.`);
+      }
+      await tx.conversionFactor.delete({
+        where: { id },
+      });
+
+      await this.auditLog.log({
+        organizationId,
+        userId,
+        action: 'DELETE_CONVERSION_FACTOR',
+        entityType: 'ConversionFactor',
+        entityId: id,
+        description: `Deleted conversion factor ${existing.name}`,
+        oldValue: existing,
+      }, tx);
+      return existing;
     });
 
-    await this.activityTracking.track({
+    await trackOptionalActivity(this.activityTracking, {
       organizationId,
       userId,
       eventName: 'CONVERSION_FACTOR_DELETED',
@@ -979,6 +1177,13 @@ export class ConversionFactorsService {
     }
 
     return existing;
+  }
+
+  private get holdGuard() {
+    if (!this.legalHolds) {
+      throw new ServiceUnavailableException('Legal hold enforcement is unavailable.');
+    }
+    return this.legalHolds;
   }
 
   async findGovernedFactorVersion(id: string) {
@@ -1136,11 +1341,6 @@ export class ConversionFactorsService {
         );
       }
 
-      if (!this.isOfficialSource(version.source.sourceAuthority)) {
-        throw new BadRequestException(
-          'Official government confidence requires an official source authority.',
-        );
-      }
     }
   }
 
@@ -1177,8 +1377,8 @@ export class ConversionFactorsService {
     }
   }
 
-  private async deprecatePreviousProductionVersions(version: NonNullable<FactorVersionWithGovernance>) {
-    const previousVersions = await this.prisma.factorVersion.findMany({
+  private async deprecatePreviousProductionVersions(version: NonNullable<FactorVersionWithGovernance>, client: Prisma.TransactionClient) {
+    const previousVersions = await client.factorVersion.findMany({
       where: {
         id: { not: version.id },
         factorId: version.factorId,
@@ -1192,7 +1392,7 @@ export class ConversionFactorsService {
     });
 
     for (const previous of previousVersions) {
-      const deprecated = await this.prisma.factorVersion.update({
+      const deprecated = await client.factorVersion.update({
         where: { id: previous.id },
         data: { status: 'DEPRECATED' },
         include: { factor: true, source: true },
@@ -1208,7 +1408,7 @@ export class ConversionFactorsService {
         newValue: deprecated,
         reason: `Replaced by factor version ${version.version}`,
         changedBy: version.reviewedBy ?? undefined,
-      });
+      }, client);
     }
   }
 
@@ -1222,8 +1422,8 @@ export class ConversionFactorsService {
     newValue?: unknown;
     reason?: string;
     changedBy?: string;
-  }) {
-    await this.prisma.factorChangeLog.create({
+  }, client: Prisma.TransactionClient = this.prisma) {
+    await client.factorChangeLog.create({
       data: {
         factorId: input.factorId,
         factorVersionId: input.factorVersionId,
@@ -1263,7 +1463,6 @@ export class ConversionFactorsService {
   }
 }
 
-
 function parseOptionalDate(value?: string | null) {
   if (!value) return null;
   const date = new Date(value);
@@ -1287,26 +1486,6 @@ function inferDraftUpdateAction(previous: { factorValue: Prisma.Decimal; sourceI
   return 'STATUS_CHANGED';
 }
 
-
-const OFFICIAL_SOURCE_AUTHORITIES = [
-  'environment and climate change canada',
-  'eccc',
-  'us epa',
-  'epa',
-  'defra',
-  'ipcc',
-  'ghg protocol',
-  'greenhouse gas protocol',
-];
-
-function isOfficialSourceAuthority(sourceAuthority?: string | null) {
-  const source = normalizeText(sourceAuthority);
-  if (!source) return false;
-  return OFFICIAL_SOURCE_AUTHORITIES.some(
-    (authority) => source === authority || source.includes(authority),
-  );
-}
-
 function normalizeText(value?: string | null) {
   return String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
@@ -1327,7 +1506,7 @@ function isTrackedOnlyActivity(activityType?: string | null) {
 }
 
 function allowsCountryLevelFallback(activityType?: string | null) {
-  return ['DIESEL', 'GASOLINE', 'NATURAL_GAS', 'HOTEL', 'PROPANE'].includes(
+  return ['DIESEL', 'GASOLINE', 'NATURAL_GAS', 'HOTEL', 'PROPANE', 'AIR_TRAVEL'].includes(
     String(activityType ?? '').toUpperCase(),
   );
 }

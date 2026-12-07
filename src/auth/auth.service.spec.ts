@@ -7,6 +7,9 @@ import {
 import { MembershipRole, UserRole } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import { AuthService } from './auth.service';
+import { InvitationPurpose } from './dto/create-pilot-reviewer.dto';
+import { SYNTHETIC_ONLY_PILOT_NOTICE } from '../common/policies/synthetic-only-pilot';
+import { ensureGoldenSampleDataForWorkspace } from '../sample-data/golden-sample-data.service';
 
 describe('AuthService login resilience', () => {
   const originalEnv = process.env;
@@ -51,6 +54,7 @@ describe('AuthService login resilience', () => {
       LOCAL_DEMO_USER_ID: 'local-demo-user',
       LOCAL_DEMO_ORGANIZATION_ID: 'local-demo-organization',
       LOCAL_DEMO_ORGANIZATION_NAME: 'CarbonLite Pilot Demo Workspace',
+      PUBLIC_REGISTRATION_ENABLED: 'false',
     };
     jwt.signAsync.mockResolvedValue('local-demo-token');
     jwt.verifyAsync.mockReset();
@@ -67,7 +71,25 @@ describe('AuthService login resilience', () => {
       jwt as never,
       auditLog as never,
       activityTracking as never,
+      {
+        ensureGoldenSampleDataForWorkspace: (organizationId: string, options?: { force?: boolean; createdById?: string | null }) =>
+          ensureGoldenSampleDataForWorkspace(prisma as never, organizationId, options),
+        ensureGoldenSampleDataInTransaction: (tx: never, organizationId: string, options?: { force?: boolean; createdById?: string | null }) =>
+          ensureGoldenSampleDataForWorkspace(tx, organizationId, options),
+      } as never,
     );
+  });
+
+  it('denies public registration unless the server explicitly enables it', async () => {
+    await expect(
+      service.register({
+        organizationName: 'Unapproved Organization',
+        email: 'unapproved@example.com',
+        password: 'Fictional-Test-Only!2026',
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   afterAll(() => {
@@ -89,6 +111,7 @@ describe('AuthService login resilience', () => {
         organizationId: 'local-demo-organization',
         organizationName: 'CarbonLite Pilot Demo Workspace',
         role: UserRole.ADMIN,
+        platformRole: UserRole.ADMIN,
       },
     });
   });
@@ -111,6 +134,54 @@ describe('AuthService login resilience', () => {
     ).rejects.toBeInstanceOf(UnauthorizedException);
   });
 
+  it('rejects login when the organization is suspended', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      email: 'user@example.com',
+      organizationId: 'org-1',
+      passwordHash: bcrypt.hashSync('Fictional-Test-Only!2026', 10),
+      isActive: true,
+      role: UserRole.USER,
+      accountExpiresAt: null,
+      organization: {
+        id: 'org-1',
+        name: 'Suspended Org',
+        isActive: true,
+        customerStatus: 'SUSPENDED',
+      },
+    });
+
+    await expect(
+      service.login('user@example.com', 'Fictional-Test-Only!2026'),
+    ).rejects.toThrow('Organization access is unavailable');
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('returns the synthetic-only notice when a customer logs in', async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'customer-1',
+      email: 'customer@example.com',
+      organizationId: 'customer-org',
+      passwordHash: bcrypt.hashSync('Fictional-Test-Only!2026', 10),
+      isActive: true,
+      role: UserRole.USER,
+      accountType: 'CUSTOMER',
+      accountExpiresAt: null,
+      organization: {
+        id: 'customer-org',
+        name: 'Customer Org',
+        isActive: true,
+        customerStatus: 'ACTIVE',
+        allowDemoFactorsForCalculations: false,
+      },
+    });
+    prisma.user.update.mockResolvedValue({});
+
+    await expect(
+      service.login('customer@example.com', 'Fictional-Test-Only!2026'),
+    ).resolves.toMatchObject({ usageNotice: SYNTHETIC_ONLY_PILOT_NOTICE });
+  });
+
   it('ensures golden sample data when an existing pilot reviewer logs in', async () => {
     prisma.user.findUnique.mockResolvedValue({
       id: 'reviewer-1',
@@ -123,6 +194,8 @@ describe('AuthService login resilience', () => {
       organization: {
         id: 'sample-workspace',
         name: 'CarbonLite Sample Workspace',
+        customerStatus: 'DEMO',
+        allowDemoFactorsForCalculations: true,
       },
     });
     prisma.user.update.mockResolvedValue({});
@@ -196,6 +269,8 @@ describe('AuthService login resilience', () => {
     const workspace = {
       id: 'sample-workspace',
       name: 'CarbonLite Sample Workspace',
+      customerStatus: 'DEMO',
+      allowDemoFactorsForCalculations: true,
     };
     const createdUser = {
       id: 'reviewer-1',
@@ -210,6 +285,7 @@ describe('AuthService login resilience', () => {
         findFirst: jest.fn().mockResolvedValue(workspace),
         findUnique: jest.fn(),
         create: jest.fn(),
+        update: jest.fn().mockResolvedValue(workspace),
         findUniqueOrThrow: jest.fn(),
       },
       user: {
@@ -239,8 +315,10 @@ describe('AuthService login resilience', () => {
         organizationId: 'admin-org',
         organizationName: 'Admin Org',
         role: UserRole.ADMIN,
+        platformRole: UserRole.ADMIN,
       },
       {
+        invitationPurpose: InvitationPurpose.DEMO,
         name: 'Test Reviewer',
         email: '  Reviewer@Example.com  ',
       },
@@ -320,6 +398,8 @@ describe('AuthService login resilience', () => {
     const workspace = {
       id: 'sample-workspace',
       name: 'CarbonLite Sample Workspace',
+      customerStatus: 'DEMO',
+      allowDemoFactorsForCalculations: true,
     };
     const createdUser = {
       id: 'reviewer-1',
@@ -334,6 +414,7 @@ describe('AuthService login resilience', () => {
         findFirst: jest.fn().mockResolvedValue(workspace),
         findUnique: jest.fn(),
         create: jest.fn(),
+        update: jest.fn().mockResolvedValue(workspace),
         findUniqueOrThrow: jest.fn(),
       },
       user: {
@@ -363,8 +444,10 @@ describe('AuthService login resilience', () => {
         organizationId: 'admin-org',
         organizationName: 'Admin Org',
         role: UserRole.ADMIN,
+        platformRole: UserRole.ADMIN,
       },
       {
+        invitationPurpose: InvitationPurpose.DEMO,
         name: 'Test Reviewer',
         email: 'reviewer@example.com',
       },
@@ -373,6 +456,81 @@ describe('AuthService login resilience', () => {
     expect(result.inviteLink).toMatch(
       /^https:\/\/www\.carbonliteapp\.ca\/set-password\?token=.+/,
     );
+  });
+
+  it('prepares a real customer invitation without seeding Golden Sample data', async () => {
+    process.env.APP_URL = 'http://localhost:5173';
+    const workspace = {
+      id: 'customer-workspace',
+      name: 'Real Customer',
+      customerStatus: 'PENDING',
+      allowDemoFactorsForCalculations: false,
+    };
+    const createdUser = {
+      id: 'customer-admin',
+      email: 'customer@example.com',
+      firstName: 'Customer',
+      lastName: 'Admin',
+      accountExpiresAt: null,
+      isActive: true,
+    };
+    const tx = {
+      organization: {
+        findFirst: jest.fn().mockResolvedValue(workspace),
+        findUnique: jest.fn(),
+        create: jest.fn(),
+        update: jest.fn().mockResolvedValue(workspace),
+      },
+      user: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(createdUser),
+        update: jest.fn(),
+      },
+      membership: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        create: jest.fn().mockResolvedValue({}),
+      },
+      activityData: {
+        count: jest.fn(),
+        createMany: jest.fn(),
+      },
+      report: {
+        count: jest.fn(),
+        create: jest.fn(),
+      },
+    };
+    prisma.$transaction.mockImplementation((callback) => callback(tx));
+
+    await expect(service.createPilotReviewer(
+      {
+        id: 'admin-1',
+        email: 'admin@example.com',
+        organizationId: 'admin-org',
+        organizationName: 'Admin Org',
+        role: UserRole.ADMIN,
+        platformRole: UserRole.ADMIN,
+      },
+      {
+        name: 'Customer Admin',
+        email: 'customer@example.com',
+        workspaceName: 'Real Customer',
+        invitationPurpose: InvitationPurpose.CUSTOMER,
+      },
+    )).resolves.toMatchObject({
+      success: true,
+      invitationPurpose: InvitationPurpose.CUSTOMER,
+      usageNotice: SYNTHETIC_ONLY_PILOT_NOTICE,
+    });
+
+    expect(tx.organization.update).toHaveBeenCalledWith({
+      where: { id: workspace.id },
+      data: {
+        customerStatus: 'PENDING',
+        allowDemoFactorsForCalculations: false,
+      },
+    });
+    expect(tx.activityData.createMany).not.toHaveBeenCalled();
+    expect(tx.report.create).not.toHaveBeenCalled();
   });
 
   it('does not create pilot reviewer accounts in production when frontend URL is missing', async () => {
@@ -388,8 +546,10 @@ describe('AuthService login resilience', () => {
           organizationId: 'admin-org',
           organizationName: 'Admin Org',
           role: UserRole.ADMIN,
+          platformRole: UserRole.ADMIN,
         },
         {
+          invitationPurpose: InvitationPurpose.DEMO,
           name: 'Test Reviewer',
           email: 'reviewer@example.com',
         },
@@ -413,8 +573,10 @@ describe('AuthService login resilience', () => {
           organizationId: 'admin-org',
           organizationName: 'Admin Org',
           role: UserRole.ADMIN,
+          platformRole: UserRole.ADMIN,
         },
         {
+          invitationPurpose: InvitationPurpose.DEMO,
           name: 'Test Reviewer',
           email: 'reviewer@example.com',
         },
@@ -436,6 +598,7 @@ describe('AuthService login resilience', () => {
     ).resolves.toMatchObject({
       id: 'admin-script',
       role: UserRole.ADMIN,
+      platformRole: UserRole.ADMIN,
       organizationName: 'CarbonLite Admin Script',
     });
   });
@@ -451,6 +614,7 @@ describe('AuthService login resilience', () => {
       email: 'admin@example.com',
       organizationId: 'admin-org',
       role: UserRole.ADMIN,
+      platformRole: UserRole.ADMIN,
       isActive: true,
       organization: {
         id: 'admin-org',
@@ -464,11 +628,12 @@ describe('AuthService login resilience', () => {
     ).resolves.toMatchObject({
       id: 'admin-1',
       role: UserRole.ADMIN,
+      platformRole: UserRole.ADMIN,
       organizationName: 'Admin Org',
     });
   });
 
-  it('authenticates pilot reviewer creation with an admin membership JWT', async () => {
+  it('keeps workspace admin JWT identity separate from platform privilege', async () => {
     jwt.verifyAsync.mockResolvedValue({
       sub: 'membership-admin-1',
       email: 'membership-admin@example.com',
@@ -499,6 +664,7 @@ describe('AuthService login resilience', () => {
     ).resolves.toMatchObject({
       id: 'membership-admin-1',
       role: UserRole.ADMIN,
+      platformRole: UserRole.USER,
       organizationName: 'Admin Org',
     });
   });
@@ -514,6 +680,7 @@ describe('AuthService login resilience', () => {
           role: UserRole.USER,
         },
         {
+          invitationPurpose: InvitationPurpose.CUSTOMER,
           name: 'Test Reviewer',
           email: 'reviewer@example.com',
         },
@@ -541,8 +708,10 @@ describe('AuthService login resilience', () => {
             organizationId: 'admin-org',
             organizationName: 'Admin Org',
             role: UserRole.ADMIN,
+            platformRole: UserRole.ADMIN,
           },
           {
+            invitationPurpose: InvitationPurpose.CUSTOMER,
             name: 'Test Reviewer',
             email: invalidEmail,
           },
@@ -593,6 +762,7 @@ describe('AuthService login resilience', () => {
           organizationId: 'admin-org',
           organizationName: 'Admin Org',
           role: UserRole.ADMIN,
+          platformRole: UserRole.ADMIN,
         },
         { email: ' Reviewer@Example.com ' },
       ),
@@ -662,6 +832,7 @@ describe('AuthService login resilience', () => {
         organizationId: 'admin-org',
         organizationName: 'Admin Org',
         role: UserRole.ADMIN,
+        platformRole: UserRole.ADMIN,
       },
       { email: ' Reviewer@Example.com ' },
     );
@@ -725,6 +896,7 @@ describe('AuthService login resilience', () => {
           organizationId: 'admin-org',
           organizationName: 'Admin Org',
           role: UserRole.ADMIN,
+          platformRole: UserRole.ADMIN,
         },
         { email: 'reviewer@example.com' },
       ),
@@ -738,6 +910,7 @@ describe('AuthService login resilience', () => {
       id: 'admin-1',
       email: 'admin@example.com',
       role: UserRole.ADMIN,
+      platformRole: UserRole.ADMIN,
       accountType: null,
       isActive: true,
       organization: { id: 'admin-org', name: 'Admin Org' },
@@ -751,6 +924,7 @@ describe('AuthService login resilience', () => {
           organizationId: 'admin-org',
           organizationName: 'Admin Org',
           role: UserRole.ADMIN,
+          platformRole: UserRole.ADMIN,
         },
         { email: 'admin@example.com' },
       ),
@@ -777,6 +951,7 @@ describe('AuthService login resilience', () => {
           organizationId: 'admin-org',
           organizationName: 'Admin Org',
           role: UserRole.ADMIN,
+          platformRole: UserRole.ADMIN,
         },
         { email: 'customer@example.com' },
       ),
@@ -912,5 +1087,31 @@ describe('AuthService login resilience', () => {
     );
 
     expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects existing JWTs when the organization is suspended', async () => {
+    prisma.user.findFirst.mockResolvedValue({
+      id: 'user-1',
+      email: 'user@example.com',
+      organizationId: 'org-1',
+      role: UserRole.USER,
+      isActive: true,
+      accountExpiresAt: null,
+      organization: {
+        id: 'org-1',
+        name: 'Suspended Org',
+        isActive: true,
+        customerStatus: 'SUSPENDED',
+      },
+      memberships: [],
+    });
+
+    await expect(
+      service.validateJwtPayload({
+        sub: 'user-1',
+        email: 'user@example.com',
+        organizationId: 'org-1',
+      } as never),
+    ).rejects.toThrow('Organization access is unavailable');
   });
 });

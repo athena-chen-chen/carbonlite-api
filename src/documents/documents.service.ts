@@ -1,17 +1,31 @@
+import { assertDocumentSize, hashDocumentFile, readBoundedDocumentFile, validateDocumentContent, validateDocumentType } from './document-resource-policy';
+import { inspectSpreadsheetContainer } from '../document-extraction/spreadsheet-activity-rows';
 import {
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
-import { access, readFile, unlink } from 'fs/promises';
-import { createHash } from 'crypto';
-import { join } from 'path';
+import { unlink } from 'fs/promises';
 import { PrismaService } from '../prisma/prisma.service';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
 import { AuditLogService } from '../audit-log/audit-log.service';
-import { ActivityTrackingService } from '../activity-tracking/activity-tracking.service';
+import { ActivityTrackingService, trackOptionalActivity } from '../activity-tracking/activity-tracking.service';
+import {
+  createDocumentStorageKey,
+  DOCUMENT_STORAGE,
+  DocumentStorage,
+  DocumentStorageNotFoundError,
+  documentStorageKey,
+  isVirtualSpreadsheetSourceUrl,
+  persistedDocumentStorageUrl,
+} from './document-storage';
+import { OrganizationQuotasService } from '../organization-quotas/organization-quotas.service';
+import { DeletionRecoveryService } from '../deletion-recovery/deletion-recovery.service';
 
 @Injectable()
 export class DocumentsService {
@@ -21,6 +35,10 @@ export class DocumentsService {
     private readonly prisma: PrismaService,
     private readonly auditLog: AuditLogService,
     private readonly activityTracking: ActivityTrackingService,
+    @Inject(DOCUMENT_STORAGE) private readonly storage: DocumentStorage,
+    @Inject(OrganizationQuotasService)
+    private readonly quotas: OrganizationQuotasService | undefined = undefined,
+    @Optional() private readonly deletionRecovery?: DeletionRecoveryService,
   ) {}
 
   async upload(
@@ -30,52 +48,81 @@ export class DocumentsService {
     type?: string,
     allowDuplicate = false,
   ) {
-    const fileHash = createHash('sha256')
-      .update(await readFile(file.path))
-      .digest('hex');
-    const existingDocument = await this.prisma.document.findFirst({
-      where: { organizationId, fileHash },
-      orderBy: { createdAt: 'asc' },
-      select: {
-        id: true,
-        fileName: true,
-        createdAt: true,
-      },
-    });
-
-    if (existingDocument && !allowDuplicate) {
-      await unlink(file.path).catch(() => undefined);
-      throw new ConflictException({
-        message: 'This file appears to have already been uploaded.',
-        existingDocument,
+    let created;
+    let savedStorageKey: string | undefined;
+    try {
+      assertDocumentSize(file.size);
+      const extension = validateDocumentType(file.originalname, file.mimetype);
+      const buffer = await readBoundedDocumentFile(file.path);
+      validateDocumentContent(file.originalname, buffer);
+      if (extension === '.xlsx' || extension === '.xls') inspectSpreadsheetContainer(buffer);
+      const fileHash = await hashDocumentFile(file.path);
+      const existingDocument = await this.prisma.document.findFirst({
+        where: { organizationId, fileHash }, orderBy: { createdAt: 'asc' },
+        select: { id: true, fileName: true, createdAt: true },
       });
+      if (existingDocument && !allowDuplicate) throw new ConflictException({
+        message: 'This file appears to have already been uploaded.', existingDocument,
+      });
+      savedStorageKey = createDocumentStorageKey(organizationId, file.originalname);
+      await this.storage.save(savedStorageKey, buffer);
+      created = await this.quotaEnforcement.withUploadTransaction(
+        { organizationId, userId, fileSize: file.size },
+        async (tx) => {
+          const acceptedDocument = await tx.document.create({
+            data: {
+              organizationId,
+              uploadedById: userId,
+              fileName: file.originalname,
+              fileUrl: persistedDocumentStorageUrl(savedStorageKey!),
+              mimeType: file.mimetype,
+              fileSize: file.size,
+              fileHash,
+              type: (type as any) ?? 'OTHER',
+              status: 'UPLOADED',
+            },
+          });
+          await this.auditLog.log({
+            organizationId,
+            userId,
+            action: 'UPLOAD_DOCUMENT',
+            entityType: 'Document',
+            entityId: acceptedDocument.id,
+            description: `Uploaded document ${acceptedDocument.fileName}`,
+            newValue: acceptedDocument,
+          }, tx);
+          return {
+            value: acceptedDocument,
+            accepted: true,
+            documentId: acceptedDocument.id,
+            metadata: {
+              source: 'DOCUMENT_UPLOAD',
+              fileSize: file.size,
+              mimeType: file.mimetype,
+            },
+          };
+        },
+      );
+    } catch (error) {
+      if (savedStorageKey && !created) {
+        try {
+          await this.storage.delete(savedStorageKey);
+        } catch (cleanupError) {
+          this.logger.error(
+            `Upload compensation failed storageKey=${savedStorageKey}`,
+            cleanupError instanceof Error ? cleanupError.stack : undefined,
+          );
+          throw new ServiceUnavailableException(
+            'Document upload failed and source cleanup requires attention.',
+          );
+        }
+      }
+      throw error;
+    } finally {
+      await unlink(file.path).catch(() => this.logger.warn('Temporary upload cleanup failed.'));
     }
 
-    const created = await this.prisma.document.create({
-      data: {
-        organizationId,
-        uploadedById: userId,
-        fileName: file.originalname,
-        fileUrl: `/uploads/${file.filename}`,
-        mimeType: file.mimetype,
-        fileSize: file.size,
-        fileHash,
-        type: (type as any) ?? 'OTHER',
-        status: 'UPLOADED',
-      },
-    });
-
-    await this.auditLog.log({
-      organizationId,
-      userId,
-      action: 'UPLOAD_DOCUMENT',
-      entityType: 'Document',
-      entityId: created.id,
-      description: `Uploaded document ${created.fileName}`,
-      newValue: created,
-    });
-
-    await this.activityTracking.track({
+    await trackOptionalActivity(this.activityTracking, {
       organizationId,
       userId,
       eventName: 'DOCUMENT_UPLOADED',
@@ -126,6 +173,7 @@ export class DocumentsService {
       }),
       this.prisma.document.count({ where }),
     ]);
+    const quotaStatus = await this.quotaEnforcement.getStatus(organizationId);
 
     return {
       items: items.map((item) => {
@@ -143,6 +191,7 @@ export class DocumentsService {
       pageSize,
       total,
       totalPages: Math.ceil(total / pageSize),
+      ...(quotaStatus?.enabled ? { quotaStatus } : {}),
     };
   }
 
@@ -171,12 +220,28 @@ export class DocumentsService {
       throw new ForbiddenException('You cannot view this document.');
     }
 
-    const relativePath = document.fileUrl.replace(/^\/+/, '');
-    const absolutePath = join(process.cwd(), relativePath);
-
     try {
-      await access(absolutePath);
-    } catch {
+      const contents = await this.storage.read(documentStorageKey(document.fileUrl));
+
+      await trackOptionalActivity(this.activityTracking, {
+        organizationId,
+        userId,
+        eventName: 'DOCUMENT_VIEWED',
+        entityType: 'Document',
+        entityId: id,
+        metadata: {
+          mimeType: document.mimeType,
+        },
+        userAgent,
+      });
+
+      return {
+        fileName: document.fileName,
+        mimeType: document.mimeType || 'application/octet-stream',
+        contents,
+      };
+    } catch (error) {
+      if (!(error instanceof DocumentStorageNotFoundError)) throw error;
       this.logger.warn(
         `Uploaded file missing organizationId=${organizationId} documentId=${id} storageKey=${document.fileUrl}`,
       );
@@ -185,102 +250,57 @@ export class DocumentsService {
       );
     }
 
-    await this.activityTracking.track({
-      organizationId,
-      userId,
-      eventName: 'DOCUMENT_VIEWED',
-      entityType: 'Document',
-      entityId: id,
-      metadata: {
-        mimeType: document.mimeType,
-      },
-      userAgent,
-    });
-
-    return {
-      fileName: document.fileName,
-      mimeType: document.mimeType || 'application/octet-stream',
-      absolutePath,
-    };
   }
 
   async remove(organizationId: string, id: string, userId?: string) {
-    return this.prisma.$transaction(async (tx) => {
-      const document = await tx.document.findUnique({
-        where: { id },
-      });
-
-      if (!document) {
-        throw new NotFoundException(`Document ${id} not found.`);
-      }
-
-      if (document.organizationId !== organizationId) {
-        throw new ForbiddenException('You cannot delete this document.');
-      }
-
-      const relatedActivities = await tx.activityData.findMany({
-        where: {
-          organizationId,
-          sourceDocumentId: id,
-        },
-        select: { id: true },
-      });
-      const relatedActivityIds = relatedActivities.map((item) => item.id);
-
-      if (relatedActivityIds.length > 0) {
-        await tx.metricResult.deleteMany({
-          where: {
-            organizationId,
-            activityDataId: { in: relatedActivityIds },
-          },
-        });
-      }
-
-      const deletedActivityRecords = await tx.activityData.deleteMany({
-        where: {
-          organizationId,
-          sourceDocumentId: id,
-        },
-      });
-
-      await tx.document.delete({
-        where: { id },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          organizationId,
-          userId: userId ?? null,
-          action: 'DELETE_DOCUMENT',
-          entityType: 'Document',
-          entityId: id,
-          description: `Deleted document ${document.fileName}`,
-          oldValue: JSON.parse(
-            JSON.stringify({
-              document,
-              deletedActivityRecords: deletedActivityRecords.count,
-            }),
-          ),
-        },
-      });
-
-      await tx.userActivityEvent.create({
-        data: {
-          organizationId,
-          userId: userId ?? null,
-          eventName: 'DOCUMENT_DELETED',
-          entityType: 'Document',
-          entityId: id,
-          metadata: {
-            deletedActivityRecords: deletedActivityRecords.count,
-          },
-        },
-      });
-
+    const document = await this.prisma.document.findUnique({
+      where: { id },
+      select: { fileUrl: true },
+    });
+    if (document && isVirtualSpreadsheetSourceUrl(document.fileUrl)) {
+      const outcome = await this.recovery.deleteVirtualDocument(
+        organizationId,
+        id,
+        userId,
+      );
+      if (!outcome) throw new NotFoundException(`Document ${id} not found.`);
       return {
         deletedDocument: true,
-        deletedActivityRecords: deletedActivityRecords.count,
+        deletedActivityRecords: 0,
+        preservedActivityRecords: outcome.preservedActivityRecords,
+        sourceEvidence: 'NONE' as const,
+        storageLifecycle: 'NOT_APPLICABLE' as const,
+        idempotent: false,
       };
-    });
+    }
+
+    const intent = await this.recovery.prepareDocument(organizationId, id, userId);
+    if (!intent) throw new NotFoundException(`Document ${id} not found.`);
+    const outcome = await this.recovery.completeDocument(organizationId, id, userId);
+    if (!outcome) throw new NotFoundException(`Document ${id} not found.`);
+    return {
+      deletedDocument: true,
+      deletedActivityRecords: 0,
+      preservedActivityRecords: outcome.preservedActivityRecords,
+      sourceEvidence: 'QUARANTINED' as const,
+      deletionIntentId: outcome.intent.id,
+      storageLifecycle: outcome.intent.status,
+      idempotent: outcome.idempotent,
+    };
   }
+
+  private get recovery() {
+    if (!this.deletionRecovery) {
+      throw new ServiceUnavailableException('Recoverable deletion enforcement is unavailable.');
+    }
+    return this.deletionRecovery;
+  }
+
+  private get quotaEnforcement() {
+    if (!this.quotas) {
+      throw new ServiceUnavailableException('Organization quota enforcement is unavailable.');
+    }
+    return this.quotas;
+  }
+
 }

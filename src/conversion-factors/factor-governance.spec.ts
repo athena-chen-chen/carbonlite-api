@@ -5,6 +5,77 @@ import { validate } from 'class-validator';
 import { CreateFactorVersionDto } from './dto/create-factor-version.dto';
 
 describe('factor provenance', () => {
+  const approvedGovernance = {
+    applicability: 'CORPORATE_INVENTORY' as const,
+    emissionBasis: 'DIRECT_CO2E' as const,
+    verified: true,
+    verificationStatus: 'VERIFIED',
+  };
+
+  it('fails closed for known reference-only methods and unsafe result dimensions', () => {
+    expect(
+      isInventoryFactorEligible({
+        id: 'eccc-natural-gas-canada-generic-gj-2025',
+        resultUnit: 'kgCO2e',
+      }),
+    ).toBe(false);
+    expect(
+      isInventoryFactorEligible({
+        id: 'factor-electricity-ab',
+        resultUnit: 'kgCO2e',
+      }),
+    ).toBe(false);
+    expect(
+      isInventoryFactorEligible({
+        resultUnit: 'kgCO2e',
+        methodologyProvenance: { sourceVersion: 'ECCC_REFERENCE_2026' },
+      }),
+    ).toBe(false);
+    expect(
+      isInventoryFactorEligible({
+        activityType: 'ELECTRICITY',
+        jurisdictionRegion: 'Alberta',
+        factorSet: 'PILOT_DEFAULT_V0_1',
+        resultUnit: 'kgCO2e',
+      }),
+    ).toBe(false);
+    expect(
+      isInventoryFactorEligible({
+        activityType: 'ELECTRICITY',
+        jurisdiction: 'Alberta, Canada',
+        sourceAuthority: 'CarbonLite System Defaults',
+        sourceDocument: 'CarbonLite Default Factor Library v1.0',
+        resultUnit: 'kgCO2e',
+      }),
+    ).toBe(false);
+    expect(
+      isInventoryFactorEligible({
+        activityType: 'ELECTRICITY',
+        jurisdictionRegion: 'Alberta',
+        sourceAuthority: 'Reviewed inventory agency',
+        sourceDocument: 'Approved corporate factor',
+        resultUnit: 'kgCO2e',
+        ...approvedGovernance,
+      }),
+    ).toBe(true);
+    expect(
+      isInventoryFactorEligible({ inputUnit: 'L', resultUnit: 'g CO2/L' }),
+    ).toBe(false);
+    expect(
+      isInventoryFactorEligible({ inputUnit: 'kWh', resultUnit: 'kgCO2e/GJ' }),
+    ).toBe(false);
+    expect(
+      isInventoryFactorEligible({ inputUnit: 'litres', resultUnit: 'kgCO2e/L', ...approvedGovernance }),
+    ).toBe(true);
+  });
+ it('makes future eligibility depend on complete governance metadata rather than identity', () => {
+  const future = { id: 'unseen-future-factor-id', inputUnit: 'L', resultUnit: 'kgCO2e', ...approvedGovernance };
+  expect(isInventoryFactorEligible(future)).toBe(true);
+  expect(isInventoryFactorEligible({ ...future, applicability: 'REFERENCE_ONLY' })).toBe(false);
+  expect(isInventoryFactorEligible({ ...future, verified: false })).toBe(false);
+  expect(isInventoryFactorEligible({ ...future, emissionBasis: undefined })).toBe(true);
+  expect(isInventoryFactorEligible({ ...future, emissionBasis: undefined, resultUnit: undefined })).toBe(false);
+ });
  it('captures source version, source year, publication date, factor vintage and historical identity separately', () => {
   const factor = { id: 'version-2026', factorId: 'egdf', version: '2026.1', factorYear: 2026,
     applicability: 'ALBERTA_OFFSET_PROJECT', emissionBasis: 'DIRECT_CO2E',

@@ -8,19 +8,34 @@ import { AppModule } from './app.module';
 import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
 import { PerfTimer, SLOW_REQUEST_THRESHOLD_MS } from './common/monitoring/performance-logging';
 import { initSentry } from './sentry';
+import { configureHttpSecurity } from './common/security/http-security';
+import { RecoveryAccessPolicy, restoreAccessGate } from './common/security/restore-access-gate';
 
 async function bootstrap() {
   initSentry();
 
+  // Validate the external recovery trust boundary before Nest initializes any
+  // application module. A locked/invalid recovery still starts health and the
+  // explicitly allowlisted, authenticated read-only reconciliation route.
+  const recoveryAccessPolicy = new RecoveryAccessPolicy(process.env);
+  const recoveryStartup = await recoveryAccessPolicy.evaluate();
+  if (recoveryStartup.blocked) {
+    new Logger('RecoveryAccess').warn(
+      `Recovery access locked reason=${recoveryStartup.reason}`,
+    );
+  }
+
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   const requestLogger = new Logger('RequestPerformance');
+
+  app.use(restoreAccessGate(recoveryAccessPolicy));
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     const timer = new PerfTimer();
 
     res.on('finish', () => {
       const durationMs = timer.elapsedMs();
-      const requestPath = (req.originalUrl || req.url).split('?')[0];
+      const requestPath = typeof req.route?.path === 'string' ? req.route.path.slice(0, 256) : '[UNMATCHED]';
       const message = `${req.method} ${requestPath} ${res.statusCode} ${durationMs}ms`;
 
       if (durationMs > SLOW_REQUEST_THRESHOLD_MS) {
@@ -34,7 +49,7 @@ async function bootstrap() {
     next();
   });
 
-  app.enableCors();
+  configureHttpSecurity(app);
   app.setGlobalPrefix('api', {
     exclude: [{ path: 'debug/sentry', method: RequestMethod.GET }],
   });

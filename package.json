@@ -16,8 +16,17 @@
     "prisma:migrate": "prisma migrate dev",
     "seed": "tsx prisma/seed.ts",
     "seed:alberta-egdf:neon": "node --import tsx scripts/seed-alberta-egdf-2026.mjs",
+    "seed:eccc-refined-petroleum:localdb": "node --import tsx scripts/seed-eccc-refined-petroleum-2026.mjs",
+    "seed:eccc-natural-gas-alberta:neon": "node --import tsx scripts/seed-eccc-natural-gas-alberta-2026.mjs",
+    "seed:desnz-hotel-canada:neon": "node --import tsx scripts/seed-desnz-hotel-canada-2026.mjs",
+    "seed:epa-air-travel:neon": "node --import tsx scripts/seed-epa-air-travel-2025.mjs",
+    "seed:eccc-electricity-canada:neon": "node --import tsx scripts/seed-eccc-electricity-canada-2026.mjs",
+    "factors:load:production": "node --import tsx scripts/load-production-factors.mjs",
+    "factors:verify:production": "node --import tsx scripts/verify-production-factors.mjs",
     "seed:sample-workspace": "tsx scripts/seed-sample-workspace.ts",
-    "reset:user-password": "node scripts/reset-user-password.mjs"
+    "reset:user-password": "node scripts/reset-user-password.mjs",
+    "recovery:rehearsal": "tsx scripts/recovery-rehearsal/run-rehearsal.ts",
+    "recovery:control:init-local": "tsx scripts/recovery-control/init-local-recovery-session.ts"
   },
   "dependencies": {
     "@nestjs/common": "^11.1.6",

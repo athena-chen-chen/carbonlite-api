@@ -1,20 +1,24 @@
+import { writeSafeError } from '../common/logging/safe-log';
+import { assertDocumentSize, assertReviewRowLimit, validateDocumentContent, validateDocumentType } from '../documents/document-resource-policy';
+import { extractionWorkload, withExtractionDeadline, EXTRACTION_TIMEOUT_MS, MAX_PROVIDER_OUTPUT_CHARACTERS, MAX_PROVIDER_OUTPUT_TOKENS } from './extraction-workload';
 import { CalculationSnapshotsService } from '../metrics/calculation-snapshots.service';
 import {
   BadRequestException,
+  HttpException,
+  Inject,
   Injectable,
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import type { ResponseInputContent } from 'openai/resources/responses/responses';
 import { PrismaService } from '../prisma/prisma.service';
 import { openai } from '../openai/openai.client';
-import { access, readFile } from 'fs/promises';
-import { constants } from 'fs';
-import { join } from 'path';
 import { ActivityType, Prisma, SpreadsheetImportReviewRow } from '@prisma/client';
 import { AuditLogService } from '../audit-log/audit-log.service';
-import { ActivityTrackingService } from '../activity-tracking/activity-tracking.service';
+import { ActivityTrackingService, trackOptionalActivity } from '../activity-tracking/activity-tracking.service';
 import {
   normalizeJurisdictionCountry,
   normalizeJurisdictionRegion,
@@ -32,6 +36,20 @@ import {
   timeAsync,
   timeSync,
 } from '../common/monitoring/performance-logging';
+import { deriveHotelActivityBasis, readHotelBasisColumns, type HotelActivityBasis } from './hotel-activity-basis';
+import { canonicalizeAirTravelActivity, type AirTravelActivityMetadataV1 } from '../domain/air-travel/air-travel';
+import {
+  DOCUMENT_STORAGE,
+  DocumentStorage,
+  DocumentStorageNotFoundError,
+  documentStorageKey,
+} from '../documents/document-storage';
+import { OrganizationQuotasService } from '../organization-quotas/organization-quotas.service';
+import { AiAuthorizationService } from '../ai-authorization/ai-authorization.service';
+import {
+  AI_PROVIDER_OPENAI,
+  AI_SCOPE_DOCUMENT_EXTRACTION,
+} from '../ai-authorization/ai-authorization.constants';
 
 type ConfidenceLevel = 'high' | 'medium' | 'low';
 
@@ -42,6 +60,10 @@ type ParsedActivityRaw = {
   periodEnd?: string | null;
   quantity: number;
   unit: string;
+  rooms?: number | null;
+  nights?: number | null;
+  hotelActivityBasis?: HotelActivityBasis;
+  activityMetadata?: AirTravelActivityMetadataV1;
   periodRole?: string | null;
   usageType?: string | null;
   comparisonType?: string | null;
@@ -85,6 +107,9 @@ type NormalizedImportActivity = ParsedActivityRaw & {
   calculationMessage?: string | null;
 };
 
+type ImportActivityIdentity = Pick<NormalizedImportActivity,
+  'sourceSheetName' | 'sourceRow' | 'sourceReference' | 'activityType' | 'recordDate' | 'quantity' | 'unit'>;
+
 type ConfidenceField<T> = {
   value: T | null;
   confidence: ConfidenceLevel;
@@ -97,6 +122,10 @@ type ParsedActivityWithConfidence = {
   periodEnd?: string | null;
   quantity: ConfidenceField<number>;
   unit: ConfidenceField<string>;
+  rooms?: ConfidenceField<number>;
+  nights?: ConfidenceField<number>;
+  hotelActivityBasis?: HotelActivityBasis;
+  activityMetadata?: AirTravelActivityMetadataV1;
   periodRole?: string | null;
   usageType?: string | null;
   comparisonType?: string | null;
@@ -121,9 +150,47 @@ export class DocumentExtractionService {
     private readonly auditLog: AuditLogService,
     private readonly activityTracking: ActivityTrackingService,
     private readonly snapshots: CalculationSnapshotsService,
+    @Optional() @Inject(DOCUMENT_STORAGE) private readonly storage?: DocumentStorage,
+    @Inject(OrganizationQuotasService)
+    private readonly quotas: OrganizationQuotasService | undefined = undefined,
+    @Optional() private readonly aiAuthorization?: AiAuthorizationService,
   ) {}
 
   async extract(
+    organizationId: string,
+    documentId: string,
+    userId?: string,
+    userEmail?: string,
+  ) {
+    const lease = await this.quotaEnforcement.beginExtraction({
+      organizationId,
+      documentId,
+      userId,
+    });
+    try {
+      const result = await extractionWorkload.run(`${organizationId}:${documentId}`, () =>
+        this.extractWithinLimits(organizationId, documentId, userId, userEmail), !lease);
+      await this.quotaEnforcement.finishExtraction(organizationId, lease?.id, 'COMPLETED');
+      return result;
+    } catch (error) {
+      try {
+        await this.quotaEnforcement.finishExtraction(
+          organizationId,
+          lease?.id,
+          'FAILED',
+          'Extraction failed.',
+        );
+      } catch (leaseError) {
+        writeSafeError(this.logger, 'extraction-lease-release', leaseError, {
+          organizationId,
+          documentId,
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async extractWithinLimits(
     organizationId: string,
     documentId: string,
     userId?: string,
@@ -156,7 +223,7 @@ export class DocumentExtractionService {
       feature: 'document-extraction',
       operation:
         document.status === 'EXTRACTION_FAILED' ||
-        document.status === 'NO_DATA_FOUND'
+          document.status === 'NO_DATA_FOUND'
           ? 'retry-extract'
           : 'extract',
       organizationId,
@@ -170,23 +237,24 @@ export class DocumentExtractionService {
       },
     });
 
-    const relativePath = document.fileUrl.replace(/^\/+/, '');
-    const absolutePath = join(process.cwd(), relativePath);
     this.logger.log(
-      `[DocumentExtraction] retry extract documentId=${documentId} filePath=${absolutePath} storageKey=${document.fileUrl}`,
+      `[DocumentExtraction] retry extract documentId=${documentId} storageKey=${document.fileUrl}`,
     );
 
     try {
       this.validateSupportedFile(document);
 
       try {
-        await access(absolutePath, constants.R_OK);
+        if (!this.storage || !(await this.storage.exists(documentStorageKey(document.fileUrl)))) {
+          throw new DocumentStorageNotFoundError(document.fileUrl);
+        }
         this.logger.log(
-          `[DocumentExtraction] file exists documentId=${documentId} filePath=${absolutePath}`,
+          `[DocumentExtraction] file exists documentId=${documentId} storageKey=${document.fileUrl}`,
         );
-      } catch {
+      } catch (error) {
+        if (!(error instanceof DocumentStorageNotFoundError)) throw error;
         this.logger.warn(
-          `[DocumentExtraction] file missing documentId=${documentId} filePath=${absolutePath} storageKey=${document.fileUrl}`,
+          `[DocumentExtraction] file missing documentId=${documentId} storageKey=${document.fileUrl}`,
         );
         await this.prisma.document.update({
           where: { id: documentId },
@@ -219,9 +287,11 @@ export class DocumentExtractionService {
         });
       }
 
-      const fileBuffer = await readFile(absolutePath);
+      const fileBuffer = await this.storage!.read(documentStorageKey(document.fileUrl));
+      assertDocumentSize(fileBuffer.length);
+      validateDocumentContent(document.fileName, fileBuffer);
       if (/\.xlsx?$/i.test(document.fileName)) {
-        return this.extractStructuredActivityRecords({ organizationId, userId, documentId, fileName: document.fileName, fileBuffer }, parseSpreadsheetActivityRows(fileBuffer), 'EXCEL');
+        return await this.extractStructuredActivityRecords({ organizationId, userId, documentId, fileName: document.fileName, fileBuffer }, parseSpreadsheetActivityRows(fileBuffer), 'EXCEL');
       }
       const mimeType = this.resolveOpenAiMimeType(document, fileBuffer);
       const base64 = fileBuffer.toString('base64');
@@ -229,7 +299,7 @@ export class DocumentExtractionService {
       let localText = '';
 
       if (document.fileName.toLowerCase().endsWith('.json')) {
-        return this.extractStructuredJsonDocument({
+        return await this.extractStructuredJsonDocument({
           organizationId,
           userId,
           documentId,
@@ -252,16 +322,29 @@ export class DocumentExtractionService {
         `[DocumentExtraction] OpenAI request prepared documentId=${documentId} model=${this.extractionModel} mimeType=${mimeType} inputModality=${inputModality} fileSize=${fileBuffer.length}`,
       );
 
-      const response = await openai.responses.create({
+      if (!this.aiAuthorization) {
+        throw new InternalServerErrorException(
+          'AI authorization control is unavailable.',
+        );
+      }
+      await this.aiAuthorization.assertProviderRequestAllowed(
+        organizationId,
+        AI_PROVIDER_OPENAI,
+        AI_SCOPE_DOCUMENT_EXTRACTION,
+      );
+
+      const response = await withExtractionDeadline(signal => openai.responses.create({
         model: this.extractionModel,
+        store: false,
+        max_output_tokens: MAX_PROVIDER_OUTPUT_TOKENS,
         input: [
           {
             role: 'system',
             content: [
               {
                 type: 'input_text',
-	                text:
-	                  'You extract operational activity data from invoices, utility bills, receipts, and similar business documents. ' +
+                text:
+                  'You extract operational activity data from invoices, utility bills, receipts, and similar business documents. ' +
                   'Return only activity quantities and usage units, not billing charges. ' +
                   'For utility bills, return only current billing-period consumption as activity rows. ' +
                   'Do not return comparison chart values such as Last bill, Last month, Last year, same period last year, or past usage as current activities. ' +
@@ -270,7 +353,7 @@ export class DocumentExtractionService {
                   'Preserve optional costCad only when explicitly supplied for that activity; never infer it from invoice totals or charges. Missing cost must be null; explicit zero is valid. ' +
                   'If a value is missing, return null where allowed. ' +
                   'Supported activityType values: ELECTRICITY, NATURAL_GAS, DIESEL, GASOLINE, AIR_TRAVEL, STEAM, WATER, WASTE, HOTEL, SHIPPING, CUSTOM. ' +
-                  'Prefer consumption units such as kWh, MWh, GJ, m3, liters, km, and nights.',
+                  'Prefer consumption units such as kWh, MWh, GJ, m3, liters, and km. For HOTEL, extract rooms and nights separately when both are explicit; never assume a missing room count. For AIR_TRAVEL, extract IATA originAirport, destinationAirport, passengerCount, and ONE_WAY or ROUND_TRIP; never infer a missing passenger count or trip type.',
               },
             ],
           },
@@ -319,6 +402,12 @@ export class DocumentExtractionService {
                       },
                       quantity: { type: 'number' },
                       unit: { type: 'string' },
+                      rooms: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+                      nights: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+                      originAirport: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                      destinationAirport: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+                      passengerCount: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+                      tripType: { anyOf: [{ type: 'string' }, { type: 'null' }] },
                       periodRole: {
                         type: 'string',
                         enum: [
@@ -352,6 +441,12 @@ export class DocumentExtractionService {
                       'periodEnd',
                       'quantity',
                       'unit',
+                      'rooms',
+                      'nights',
+                      'originAirport',
+                      'destinationAirport',
+                      'passengerCount',
+                      'tripType',
                       'periodRole',
                       'jurisdictionCountry',
                       'jurisdictionRegion',
@@ -368,9 +463,10 @@ export class DocumentExtractionService {
             },
           },
         },
-      });
+      }, { signal, timeout: EXTRACTION_TIMEOUT_MS, maxRetries: 0 }));
 
       const rawText = response.output_text;
+      if (typeof rawText !== 'string' || rawText.length > MAX_PROVIDER_OUTPUT_CHARACTERS) throw new BadRequestException('Extraction output exceeded the processing limit.');
       this.logger.log(
         `[DocumentExtraction] OpenAI response returned documentId=${documentId} model=${this.extractionModel} inputModality=${inputModality} responseStatus=${response.status ?? 'unknown'}`,
       );
@@ -383,10 +479,12 @@ export class DocumentExtractionService {
         );
         throw parseError;
       }
-      const activityRows = this.filterOperationalActivityRows(parsed.activities ?? []);
+      if (!Array.isArray(parsed.activities)) throw new BadRequestException('Invalid extraction result.');
+      assertReviewRowLimit(parsed.activities.length);
+      const activityRows = this.filterOperationalActivityRows(parsed.activities);
 
       const parsedActivities = activityRows.map((activity) =>
-        this.addConfidence(activity),
+        this.addConfidence(this.canonicalizeHotelActivity(activity)),
       );
       const sourceRowCount = localText
         ? this.estimateSourceRowCount(document, localText)
@@ -400,11 +498,6 @@ export class DocumentExtractionService {
         ? `Possible missing rows: source has ${sourceRowCount} rows, AI extracted ${extractedRowCount}.`
         : null;
       const status = extractedRowCount > 0 ? 'REVIEW_REQUIRED' : 'NO_DATA_FOUND';
-
-      await this.prisma.document.update({
-        where: { id: documentId },
-        data: { status },
-      });
 
       if (extractedRowCount === 0) {
         this.logger.warn(
@@ -438,33 +531,36 @@ export class DocumentExtractionService {
         extractedAt: new Date().toISOString(),
       };
 
-      await this.saveExtractionResult({
-        organizationId,
-        documentId,
-        status,
-        parsedActivities,
-        sourceRowCount,
-        extractedRowCount,
-        possibleMissingRows,
-        warning,
-      });
-
-      await this.auditLog.log({
-        organizationId,
-        userId,
-        action: 'EXTRACT_DOCUMENT',
-        entityType: 'Document',
-        entityId: documentId,
-        description:
-          status === 'NO_DATA_FOUND'
-            ? 'Extracted document but no emissions data was detected'
-            : 'Extracted document',
-        newValue: {
+      await this.prisma.$transaction(async tx => {
+        await tx.document.update({ where: { id: documentId }, data: { status } });
+        await this.saveExtractionResult({
+          organizationId,
+          documentId,
           status,
+          parsedActivities,
           sourceRowCount,
           extractedRowCount,
           possibleMissingRows,
-        },
+          warning,
+        }, tx);
+
+        await this.auditLog.log({
+          organizationId,
+          userId,
+          action: 'EXTRACT_DOCUMENT',
+          entityType: 'Document',
+          entityId: documentId,
+          description:
+            status === 'NO_DATA_FOUND'
+              ? 'Extracted document but no emissions data was detected'
+              : 'Extracted document',
+          newValue: {
+            status,
+            sourceRowCount,
+            extractedRowCount,
+            possibleMissingRows,
+          },
+        }, tx);
       });
 
       await this.trackExtractionEvent({
@@ -492,7 +588,7 @@ export class DocumentExtractionService {
 
       if (this.isMissingFileError(error)) {
         this.logger.warn(
-          `[DocumentExtraction] file missing during read documentId=${documentId} filePath=${absolutePath} storageKey=${document.fileUrl}`,
+          `[DocumentExtraction] file missing during read documentId=${documentId} storageKey=${document.fileUrl}`,
         );
         await this.prisma.document.update({
           where: { id: documentId },
@@ -525,7 +621,7 @@ export class DocumentExtractionService {
         });
       }
 
-      if (error instanceof BadRequestException) {
+      if (error instanceof HttpException) {
         await this.prisma.document.update({
           where: { id: documentId },
           data: { status: 'EXTRACTION_FAILED' },
@@ -536,23 +632,18 @@ export class DocumentExtractionService {
           documentId,
           eventName: 'DOCUMENT_EXTRACT_FAILED',
           metadata: {
-            reason: 'BAD_REQUEST',
+            reason: error.getStatus() === 504 ? 'TIMEOUT' : 'BAD_REQUEST',
           },
         });
         throw error;
       }
 
-      this.logger.error(
-        `[DocumentExtraction] extraction failed documentId=${documentId} filePath=${absolutePath} storageKey=${document.fileUrl} reason=${
-          error instanceof Error ? error.message : String(error)
-        }`,
-        error instanceof Error ? error.stack : undefined,
-      );
+      writeSafeError(this.logger, 'document-extraction', error, { organizationId, documentId });
       captureAppError(error, {
         feature: 'document-extraction',
         operation:
           document.status === 'EXTRACTION_FAILED' ||
-          document.status === 'NO_DATA_FOUND'
+            document.status === 'NO_DATA_FOUND'
             ? 'retry-extract'
             : 'extract',
         userId,
@@ -597,60 +688,7 @@ export class DocumentExtractionService {
     fileName: string;
     mimeType: string | null;
   }) {
-    const fileName = document.fileName.toLowerCase();
-    const mimeType = document.mimeType?.toLowerCase() ?? '';
-    const supportedExtensions = [
-      '.pdf',
-      '.csv',
-      '.xlsx',
-      '.xls',
-      '.png',
-      '.jpg',
-      '.jpeg',
-      '.json',
-    ];
-    const supportedMimeTypes = [
-      'application/pdf',
-      'text/csv',
-      'application/csv',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'application/vnd.ms-excel',
-      'image/png',
-      'image/jpeg',
-      'application/json',
-      'text/json',
-    ];
-
-    const hasSupportedExtension = supportedExtensions.some((extension) =>
-      fileName.endsWith(extension),
-    );
-    const hasSupportedMimeType =
-      Boolean(mimeType) &&
-      supportedMimeTypes.some((supportedMimeType) =>
-        mimeType.startsWith(supportedMimeType),
-      );
-
-    if (!hasSupportedExtension && !hasSupportedMimeType) {
-      this.logger.warn(
-        `[DocumentExtraction] unsupported file type documentId=${document.id} fileName=${document.fileName} mimeType=${document.mimeType}`,
-      );
-      addAppBreadcrumb('Unsupported document type', {
-        feature: 'document-extraction',
-        operation: 'unsupported-file-type',
-        organizationId: document.organizationId,
-        entityType: 'Document',
-        entityId: document.id,
-        metadata: {
-          mimeType: document.mimeType,
-          fileExtension: document.fileName.includes('.')
-            ? document.fileName.split('.').pop()
-            : undefined,
-        },
-      });
-      throw new BadRequestException(
-        'Unsupported file type. Please upload a PDF, CSV, XLSX, PNG, JPG, or JSON file.',
-      );
-    }
+    validateDocumentType(document.fileName, document.mimeType);
   }
 
   private buildExtractionUserContent(input: {
@@ -803,8 +841,11 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     records: Record<string, unknown>[],
     sourceFormat: 'JSON' | 'EXCEL',
   ) {
+    assertReviewRowLimit(records.length);
     const parsedActivities = records.map((record) => {
-      const parsed = this.addConfidence(this.normalizeActivityForExtraction(record, input.fileName));
+      const parsed = this.addConfidence(this.canonicalizeHotelActivity(
+        this.normalizeActivityForExtraction(record, input.fileName),
+      ));
       if (sourceFormat === 'JSON') return parsed;
       return {
         ...parsed,
@@ -829,38 +870,36 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
       extractedAt: new Date().toISOString(),
     };
 
-    await this.prisma.document.update({
-      where: { id: input.documentId },
-      data: { status },
-    });
-
-    await this.saveExtractionResult({
-      organizationId: input.organizationId,
-      documentId: input.documentId,
-      status,
-      parsedActivities,
-      sourceRowCount: records.length,
-      extractedRowCount,
-      possibleMissingRows: false,
-      warning: null,
-    });
-
-    await this.auditLog.log({
-      organizationId: input.organizationId,
-      userId: input.userId,
-      action: 'EXTRACT_DOCUMENT',
-      entityType: 'Document',
-      entityId: input.documentId,
-      description:
-        status === 'NO_DATA_FOUND'
-          ? `Extracted ${sourceFormat} document but no activity records were detected`
-          : `Extracted ${sourceFormat} document`,
-      newValue: {
+    await this.prisma.$transaction(async tx => {
+      await tx.document.update({ where: { id: input.documentId }, data: { status } });
+      await this.saveExtractionResult({
+        organizationId: input.organizationId,
+        documentId: input.documentId,
         status,
+        parsedActivities,
         sourceRowCount: records.length,
         extractedRowCount,
         possibleMissingRows: false,
-      },
+        warning: null,
+      }, tx);
+
+      await this.auditLog.log({
+        organizationId: input.organizationId,
+        userId: input.userId,
+        action: 'EXTRACT_DOCUMENT',
+        entityType: 'Document',
+        entityId: input.documentId,
+        description:
+          status === 'NO_DATA_FOUND'
+            ? `Extracted ${sourceFormat} document but no activity records were detected`
+            : `Extracted ${sourceFormat} document`,
+        newValue: {
+          status,
+          sourceRowCount: records.length,
+          extractedRowCount,
+          possibleMissingRows: false,
+        },
+      }, tx);
     });
 
     await this.trackExtractionEvent({
@@ -888,6 +927,11 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     activity: Record<string, unknown>,
     fallbackSourceReference: string,
   ): ParsedActivityRaw {
+    const activityType = this.normalizeActivityType(
+      this.readAliasedField(activity, [
+        'activityType', 'Activity Type', 'activity type', 'ActivityType', 'category', 'Category',
+      ]),
+    );
     const quantity = Number(
       this.readAliasedField(activity, [
         'quantity',
@@ -898,18 +942,21 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
         'Usage',
       ]),
     );
+    let airTravel: ReturnType<typeof canonicalizeAirTravelActivity> | null = null;
+    if (activityType === 'AIR_TRAVEL') {
+      try {
+        airTravel = canonicalizeAirTravelActivity({ activityType, activityMetadata: {
+          schemaVersion: 1, type: 'AIR_TRAVEL',
+          originAirport: this.readAliasedField(activity, ['originAirport', 'Origin Airport']),
+          destinationAirport: this.readAliasedField(activity, ['destinationAirport', 'Destination Airport']),
+          passengerCount: this.readAliasedField(activity, ['passengerCount', 'Passengers']),
+          tripType: this.readAliasedField(activity, ['tripType', 'Trip Type']),
+        } });
+      } catch { /* Incomplete extraction remains reviewable. */ }
+    }
 
     return {
-      activityType: this.normalizeActivityType(
-        this.readAliasedField(activity, [
-          'activityType',
-          'Activity Type',
-          'activity type',
-          'ActivityType',
-          'category',
-          'Category',
-        ]),
-      ),
+      activityType,
       recordDate: this.readAliasedField(activity, [
         'recordDate',
         'Record Date',
@@ -938,8 +985,11 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
           'End Date',
         ]),
       ),
-      quantity: Number.isFinite(quantity) ? quantity : NaN,
-      unit: this.readAliasedField(activity, ['unit', 'Unit', 'units', 'Units']),
+      quantity: airTravel?.derivedRoute ? Number(airTravel.quantity) : Number.isFinite(quantity) ? quantity : NaN,
+      unit: airTravel?.derivedRoute ? 'passenger-km' : this.readAliasedField(activity, ['unit', 'Unit', 'units', 'Units']),
+      activityMetadata: airTravel?.activityMetadata ?? undefined,
+      rooms: this.readOptionalNumber(activity, ['rooms', 'Rooms', 'roomCount', 'Room Count']),
+      nights: this.readOptionalNumber(activity, ['nights', 'Nights', 'nightCount', 'Night Count']),
       periodRole: this.normalizeOptionalText(
         this.readAliasedField(activity, ['periodRole', 'Period Role', 'period role']),
       ),
@@ -1007,6 +1057,7 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
   }
 
   private isMissingFileError(error: unknown) {
+    if (error instanceof DocumentStorageNotFoundError) return true;
     const code = (error as { code?: string } | null)?.code;
     return code === 'ENOENT' || code === 'ENOTDIR';
   }
@@ -1059,20 +1110,7 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
   ) {
     const totalTimer = new PerfTimer();
 
-    const { result: validationResult, durationMs: validationDurationMs } =
-      await timeAsync(async () => {
-        const document = await this.prisma.document.findFirst({
-          where: { id: documentId, organizationId },
-          include: { extractions: { select: { extractedRows: true }, take: 1 } },
-        });
-
-        if (!document) {
-          throw new NotFoundException('Document not found');
-        }
-
-        return { document };
-      });
-    const { document } = validationResult;
+    let validationDurationMs = 0;
 
     const { result: normalizedActivities, durationMs: parseDurationMs } = timeSync(
       () => activities.map((activity) => this.normalizeActivityForImport(activity)),
@@ -1082,8 +1120,27 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     const { result: createdIds, durationMs: databaseInsertUpdateDurationMs } =
       await timeAsync(() =>
         this.prisma.$transaction(async (tx) => {
+          const validation = await timeAsync(async () => {
+            // Serialize confirms for this tenant-owned source across processes.
+            // Acquire before reading staging or imported identities and hold
+            // through all inserts/state updates until this transaction ends.
+            const locked = await tx.$queryRaw<Array<{ id: string }>>`
+              SELECT "id" FROM "Document"
+              WHERE "id" = ${documentId} AND "organizationId" = ${organizationId}
+              FOR UPDATE`;
+            if (!locked.length) throw new NotFoundException('Document not found');
+            const document = await tx.document.findFirst({
+              where: { id: documentId, organizationId },
+              include: { extractions: { select: { extractedRows: true }, take: 1 } },
+            });
+            if (!document) throw new NotFoundException('Document not found');
+            return document;
+          });
+          const document = validation.result;
+          validationDurationMs = validation.durationMs;
           const ids: string[] = [];
           let trackedMetricCount = 0;
+          let blockedImportCount = 0;
           const spreadsheetReviewRows = await tx.spreadsheetImportReviewRow.findMany({
             where: {
               organizationId,
@@ -1111,7 +1168,7 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
             activity.jurisdictionRegion = supplied(['jurisdictionRegion','province','region','Province']) ? activity.jurisdictionRegion : staged.jurisdictionRegion;
             activity.facilityName = supplied(['facilityName','facility','site','location']) ? activity.facilityName : staged.facilityName;
             const fields = await this.snapshots.fields(tx, { ...activity, id: staged.id, organizationId, quantity: new Prisma.Decimal(activity.quantity), recordDate: new Date(activity.recordDate), createdAt: staged.createdAt, document: null }, userId, 1);
-            const editable = { activityType: activity.activityType, quantity: new Prisma.Decimal(activity.quantity), unit: activity.unit, recordDate: new Date(activity.recordDate), jurisdictionCountry: activity.jurisdictionCountry, jurisdictionRegion: activity.jurisdictionRegion, facilityName: activity.facilityName };
+            const editable = { activityType: activity.activityType, quantity: new Prisma.Decimal(activity.quantity), unit: activity.unit, activityMetadata: activity.activityMetadata ? activity.activityMetadata as unknown as Prisma.InputJsonValue : Prisma.JsonNull, recordDate: new Date(activity.recordDate), jurisdictionCountry: activity.jurisdictionCountry, jurisdictionRegion: activity.jurisdictionRegion, facilityName: activity.facilityName };
             const { calculationSnapshot, calculationVersion, calculatedAt, ...stagedFields } = fields;
             const updated = await tx.spreadsheetImportReviewRow.update({ where: { id: staged.id, organizationId }, data: { ...editable, ...stagedFields, status: fields.calculationStatus === 'CALCULATED' ? 'READY' : fields.calculationStatus === 'TRACKED_ONLY' ? 'TRACKED_ONLY' : 'NEEDS_REVIEW', issues: [] } });
             Object.assign(staged, updated);
@@ -1127,6 +1184,7 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
             },
             select: {
               sourceRow: true,
+              sourceSheetName: true,
               sourceReference: true,
               activityType: true,
               recordDate: true,
@@ -1138,6 +1196,7 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
             existingActivities.flatMap((activity) => {
               const keyInput = {
                 sourceRow: activity.sourceRow,
+                sourceSheetName: activity.sourceSheetName,
                 sourceReference: activity.sourceReference,
                 activityType: activity.activityType,
                 recordDate: activity.recordDate.toISOString().slice(0, 10),
@@ -1149,17 +1208,25 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
             }),
           );
 
+          const importedSourceRows = new Set(existingActivities
+            .map(row => this.normalizeOptionalText(row.sourceRow)).filter(Boolean));
+          const wasImported = (activity: ImportActivityIdentity) => {
+            const sourceRow = this.normalizeOptionalText(activity.sourceRow);
+            const sourceSheetName = this.normalizeOptionalText(activity.sourceSheetName);
+            // A legacy caller omitting the sheet retains its row-only retry
+            // semantics. Explicit sheets only match that sheet or legacy rows
+            // persisted without sheet metadata, never another explicit sheet.
+            if (sourceRow && !sourceSheetName && importedSourceRows.has(sourceRow)) return true;
+            return importedKeys.has(this.buildImportActivityRecordKey(documentId, activity)) ||
+              importedKeys.has(this.buildImportActivityRecordKey(documentId, { ...activity, sourceRow: null })) ||
+              Boolean(sourceRow && sourceSheetName && importedKeys.has(
+                this.buildImportActivityRecordKey(documentId, { ...activity, sourceSheetName: null }),
+              ));
+          };
+
           for (const normalized of activitiesForImport) {
-            const key = this.buildImportActivityRecordKey(documentId, normalized);
-            const fallbackKey = this.buildImportActivityRecordKey(documentId, {
-              ...normalized,
-              sourceRow: null,
-            });
-            // Older provider extractions had no physical source row. Retain their
-            // existing content identity when deterministic extraction adds it.
-            if (importedKeys.has(key) || importedKeys.has(fallbackKey)) continue;
-            const row = await tx.activityData.create({
-              data: await this.snapshots.prepareCreate(tx, {
+            if (wasImported(normalized)) continue;
+            const prepared = await this.snapshots.prepareCreate(tx, {
                 organizationId,
                 documentId,
                 activityType: normalized.activityType as any,
@@ -1170,6 +1237,8 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
                 recordYear: normalized.recordYear ?? this.getDateOnlyYear(normalized.recordDate),
                 quantity: normalized.quantity,
                 unit: normalized.unit,
+                hotelActivityBasis: normalized.hotelActivityBasis,
+                activityMetadata: normalized.activityMetadata ?? Prisma.DbNull,
                 sourceType: 'DOCUMENT_AI' as any,
                 sourceReference: normalized.sourceReference ?? null,
                 sourceDocumentId: documentId,
@@ -1201,12 +1270,19 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
                 calculatedEmissionsKgCO2e: normalized.calculatedEmissionsKgCO2e ?? null,
                 calculationStatus: normalized.calculationStatus ?? null,
                 calculationMessage: normalized.calculationMessage ?? null,
-              }, userId),
-            });
+              }, userId);
+            // Both staged and uploaded rows must pass the server-owned result.
+            // Client/staging status and a tracked scope alone cannot authorize import.
+            if (!this.isPreparedDocumentImportEligible(prepared)) {
+              blockedImportCount += 1;
+              continue;
+            }
+            const row = await tx.activityData.create({ data: prepared });
 
             ids.push(row.id);
-            if (normalized.reportTreatment === 'TRACKED_ONLY' || normalized.calculationStatus === 'TRACKED_ONLY' || normalized.activityType === 'WATER') trackedMetricCount += 1;
-            importedKeys.add(key);
+            if (prepared.calculationStatus === 'TRACKED_ONLY') trackedMetricCount += 1;
+            importedKeys.add(this.buildImportActivityRecordKey(documentId, normalized));
+            if (normalized.sourceRow) importedSourceRows.add(this.normalizeOptionalText(normalized.sourceRow));
 
           }
 
@@ -1218,19 +1294,22 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
                 if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
                 const identity = {
                   sourceRow: this.normalizeOptionalText(this.unwrapField(row.sourceRow)),
+                  sourceSheetName: this.normalizeOptionalText(this.unwrapField(row.sourceSheetName)),
                   sourceReference: this.normalizeOptionalText(this.unwrapField(row.sourceReference)),
                   activityType: this.normalizeActivityType(this.unwrapField(row.activityType)),
                   recordDate: String(this.unwrapField(row.recordDate) ?? ''),
                   quantity: Number(this.unwrapField(row.quantity)),
                   unit: String(this.unwrapField(row.unit) ?? ''),
                 };
-                return !importedKeys.has(this.buildImportActivityRecordKey(documentId, identity)) &&
-                  !importedKeys.has(this.buildImportActivityRecordKey(documentId, { ...identity, sourceRow: null }));
+                return !wasImported(identity);
               }).length
             : 0;
-          const remainingReviewCount = spreadsheetReviewRows.length
-            ? spreadsheetReviewRows.filter(row => row.status === 'NEEDS_REVIEW').length
-            : remainingExtractedCount;
+          const remainingReviewCount = Math.max(
+            spreadsheetReviewRows.length
+              ? spreadsheetReviewRows.filter(row => row.status === 'NEEDS_REVIEW').length
+              : remainingExtractedCount,
+            blockedImportCount,
+          );
           const documentStatus = remainingReviewCount > 0 ? 'REVIEW_REQUIRED' : 'IMPORTED';
           await tx.document.update({
             where: { id: documentId },
@@ -1261,7 +1340,12 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
             }, tx);
           }
           return ids;
-        }, { maxWait: 10000, timeout: 60000 }),
+        }, {
+          maxWait: 10000,
+          timeout: 60000,
+          // A waiter must read the imports committed by the previous lock holder.
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        }),
       );
 
     this.logImportPerformance('documentExtractionConfirmImport', {
@@ -1315,8 +1399,8 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     extractedRowCount: number;
     possibleMissingRows: boolean;
     warning: string | null;
-  }) {
-    await this.prisma.documentExtraction.upsert({
+  }, client: Pick<Prisma.TransactionClient, 'documentExtraction'> = this.prisma) {
+    await client.documentExtraction.upsert({
       where: {
         documentId: input.documentId,
       },
@@ -1357,7 +1441,7 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     eventName: string;
     metadata?: Record<string, unknown>;
   }) {
-    await this.activityTracking.track({
+    await trackOptionalActivity(this.activityTracking, {
       organizationId: input.organizationId,
       userId: input.userId,
       eventName: input.eventName,
@@ -1393,6 +1477,19 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     this.logger.log(message);
   }
 
+  private canonicalizeHotelActivity(activity: ParsedActivityRaw): ParsedActivityRaw {
+    const result = deriveHotelActivityBasis(activity);
+    if (result.status !== 'DERIVED') return activity;
+    return {
+      ...activity,
+      quantity: result.basis.roomNights,
+      unit: 'room-night',
+      rooms: result.basis.rooms,
+      nights: result.basis.nights,
+      hotelActivityBasis: result.basis,
+    };
+  }
+
   private addConfidence(activity: ParsedActivityRaw): ParsedActivityWithConfidence {
     return {
       activityType: {
@@ -1416,6 +1513,16 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
         value: activity.unit ?? null,
         confidence: this.getUnitConfidence(activity.unit),
       },
+      rooms: activity.rooms == null ? undefined : {
+        value: activity.rooms,
+        confidence: activity.rooms > 0 ? 'high' : 'low',
+      },
+      nights: activity.nights == null ? undefined : {
+        value: activity.nights,
+        confidence: activity.nights > 0 ? 'high' : 'low',
+      },
+      hotelActivityBasis: activity.hotelActivityBasis,
+      activityMetadata: activity.activityMetadata,
       periodRole: activity.periodRole ?? null,
       usageType: activity.usageType ?? null,
       comparisonType: activity.comparisonType ?? null,
@@ -1443,7 +1550,6 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
       },
     };
   }
-
 
   private filterOperationalActivityRows(activities: ParsedActivityRaw[]) {
     return activities.filter(
@@ -1551,6 +1657,26 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
         'Facility Province',
       ]),
     );
+    const hotelBasis = deriveHotelActivityBasis({
+      activityType: normalizedActivityType,
+      rooms: this.readAliasedField(activity, ['rooms', 'Rooms', 'roomCount', 'Room Count']),
+      nights: this.readAliasedField(activity, ['nights', 'Nights', 'nightCount', 'Night Count']),
+    });
+    let airTravel: ReturnType<typeof canonicalizeAirTravelActivity> | null = null;
+    if (normalizedActivityType === 'AIR_TRAVEL') {
+      const suppliedMetadata = this.readAliasedField(activity, ['activityMetadata']);
+      const routeMetadata = suppliedMetadata && typeof suppliedMetadata === 'object'
+        ? suppliedMetadata
+        : {
+            schemaVersion: 1, type: 'AIR_TRAVEL',
+            originAirport: this.readAliasedField(activity, ['originAirport', 'Origin Airport', 'origin']),
+            destinationAirport: this.readAliasedField(activity, ['destinationAirport', 'Destination Airport', 'destination']),
+            passengerCount: this.readAliasedField(activity, ['passengerCount', 'Passengers', 'passengers']),
+            tripType: this.readAliasedField(activity, ['tripType', 'Trip Type']),
+          };
+      try { airTravel = canonicalizeAirTravelActivity({ activityType: normalizedActivityType, activityMetadata: routeMetadata }); }
+      catch { /* Incomplete route remains Needs Review. */ }
+    }
     const normalized: ParsedActivityRaw = {
       activityType: normalizedActivityType,
       recordDate: this.readAliasedField(activity, [
@@ -1559,7 +1685,7 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
         'date',
         'Date',
       ]),
-      quantity: Number(
+      quantity: airTravel?.derivedRoute ? Number(airTravel.quantity) : hotelBasis.status === 'DERIVED' ? hotelBasis.basis.roomNights : Number(
         this.readAliasedField(activity, [
           'quantity',
           'Quantity',
@@ -1569,7 +1695,13 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
           'Usage',
         ]),
       ),
-      unit: this.readAliasedField(activity, ['unit', 'Unit', 'units', 'Units']),
+      unit: airTravel?.derivedRoute ? 'passenger-km' : hotelBasis.status === 'DERIVED'
+        ? 'room-night'
+        : this.readAliasedField(activity, ['unit', 'Unit', 'units', 'Units']),
+      rooms: hotelBasis.status === 'DERIVED' ? hotelBasis.basis.rooms : undefined,
+      nights: hotelBasis.status === 'DERIVED' ? hotelBasis.basis.nights : undefined,
+      hotelActivityBasis: hotelBasis.status === 'DERIVED' ? hotelBasis.basis : undefined,
+      activityMetadata: airTravel?.activityMetadata ?? undefined,
       periodRole: this.normalizeOptionalText(
         this.readAliasedField(activity, ['periodRole', 'Period Role', 'period role']),
       ),
@@ -1703,13 +1835,39 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     row: SpreadsheetImportReviewRow,
   ): NormalizedImportActivity | null {
     if (!this.isSpreadsheetReviewRowImportEligible(row)) return null;
-    if (!row.activityType || !row.recordDate || !row.quantity || !row.unit) return null;
+    if (!row.activityType || !row.recordDate) return null;
 
+    const rawSourceRow = row.rawSourceRow && typeof row.rawSourceRow === 'object' && !Array.isArray(row.rawSourceRow)
+      ? row.rawSourceRow as Record<string, unknown>
+      : null;
+    const hotelBasis = deriveHotelActivityBasis({
+      activityType: this.normalizeActivityType(row.activityType),
+      ...(rawSourceRow ? readHotelBasisColumns(rawSourceRow) : {}),
+    });
+    let airTravel: ReturnType<typeof canonicalizeAirTravelActivity> | null = null;
+    if (this.normalizeActivityType(row.activityType) === 'AIR_TRAVEL') {
+      const read = (aliases: string[]) => {
+        const entry = Object.entries(rawSourceRow ?? {}).find(([name]) => aliases.includes(name.toLowerCase().replace(/[^a-z0-9]/g, '')));
+        return entry?.[1];
+      };
+      try {
+        const persistedMetadata = row.activityMetadata && typeof row.activityMetadata === 'object' && !Array.isArray(row.activityMetadata)
+          ? row.activityMetadata
+          : null;
+        airTravel = canonicalizeAirTravelActivity({ activityType: 'AIR_TRAVEL', activityMetadata: persistedMetadata ?? {
+          schemaVersion: 1, type: 'AIR_TRAVEL', originAirport: read(['originairport','origin','fromairport']),
+          destinationAirport: read(['destinationairport','destination','toairport']),
+          passengerCount: read(['passengercount','passengers','numberofpassengers']), tripType: read(['triptype','direction','journeytype']),
+        } });
+      } catch { /* Staged invalid route remains blocked. */ }
+    }
+    if (!airTravel?.derivedRoute && (!row.quantity || !row.unit)) return null;
     return {
       activityType: this.normalizeActivityType(row.activityType),
       recordDate: row.recordDate.toISOString().slice(0, 10),
-      quantity: Number(row.quantity),
-      unit: row.unit,
+      quantity: airTravel?.derivedRoute ? Number(airTravel.quantity) : hotelBasis.status === 'DERIVED' ? hotelBasis.basis.roomNights : Number(row.quantity),
+      unit: airTravel?.derivedRoute ? 'passenger-km' : hotelBasis.status === 'DERIVED' ? 'room-night' : row.unit!,
+      activityMetadata: airTravel?.activityMetadata ?? undefined,
       jurisdictionCountry: normalizeJurisdictionCountry(row.jurisdictionCountry) ?? row.jurisdictionCountry,
       jurisdictionRegion: normalizeJurisdictionRegion(row.jurisdictionRegion) ?? row.jurisdictionRegion,
       facilityName: row.facilityName,
@@ -1718,6 +1876,10 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
       sourceRow: row.sourceRow,
       sourceFileName: row.sourceFileName,
       sourceSheetName: row.sourceSheetName,
+      sourceTextSnippet: rawSourceRow ? JSON.stringify(rawSourceRow) : null,
+      rooms: hotelBasis.status === 'DERIVED' ? hotelBasis.basis.rooms : undefined,
+      nights: hotelBasis.status === 'DERIVED' ? hotelBasis.basis.nights : undefined,
+      hotelActivityBasis: hotelBasis.status === 'DERIVED' ? hotelBasis.basis : undefined,
       costCad: row.costCad == null ? null : Number(row.costCad),
       costCurrency: row.costCurrency,
       matchingStatus: row.matchingStatus,
@@ -1740,6 +1902,17 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
     };
   }
 
+  private isPreparedDocumentImportEligible(
+    activity: Pick<NormalizedImportActivity, 'matchingStatus' | 'calculationStatus' | 'reportTreatment'>,
+  ) {
+    return (
+      (activity.calculationStatus === 'TRACKED_ONLY' && activity.reportTreatment === 'TRACKED_ONLY') ||
+      (activity.matchingStatus === 'MATCHED' &&
+        activity.calculationStatus === 'CALCULATED' &&
+        activity.reportTreatment === 'INCLUDED')
+    );
+  }
+
   private isSpreadsheetReviewRowImportEligible(row: SpreadsheetImportReviewRow) {
     const status = String(row.status ?? '').toUpperCase();
     const reportTreatment = String(row.reportTreatment ?? '').toUpperCase();
@@ -1759,13 +1932,10 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
 
   private buildImportActivityRecordKey(
     documentId: string,
-    activity: Pick<
-      NormalizedImportActivity,
-      'sourceRow' | 'sourceReference' | 'activityType' | 'recordDate' | 'quantity' | 'unit'
-    >,
+    activity: ImportActivityIdentity,
   ) {
     const sourceRow = this.normalizeOptionalText(activity.sourceRow);
-    if (sourceRow) return `${documentId}::row:${sourceRow}`;
+    if (sourceRow) return [documentId, 'sheet', this.normalizeOptionalText(activity.sourceSheetName) ?? '', 'row', sourceRow].join('::');
 
     return [
       documentId,
@@ -1900,4 +2070,11 @@ If it contains a utility bill, prefer ELECTRICITY or NATURAL_GAS.
 
   return map[value] ?? (Object.values(ActivityType).includes(value as ActivityType) ? value : 'CUSTOM');
 }
+
+  private get quotaEnforcement() {
+    if (!this.quotas) {
+      throw new ServiceUnavailableException('Organization quota enforcement is unavailable.');
+    }
+    return this.quotas;
+  }
 }

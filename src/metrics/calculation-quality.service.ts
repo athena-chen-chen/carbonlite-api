@@ -1,3 +1,4 @@
+import { isFactorAllowedForWorkspace } from '../conversion-factors/factor-calculation-policy';
 import { persistedCalculationDetail } from './calculation-snapshot';
 import { isInventoryFactorEligible, snapshotFactorProvenance } from '../conversion-factors/factor-governance';
 import { Injectable, Logger } from '@nestjs/common';
@@ -21,6 +22,7 @@ import {
   SLOW_REQUEST_THRESHOLD_MS,
   timeAsync,
 } from '../common/monitoring/performance-logging';
+import { airTravelFactorMatchesRoute } from '../domain/air-travel/air-travel-factor-selection';
 
 export type CalculationStatus =
   | 'CALCULATED'
@@ -250,6 +252,19 @@ export class CalculationQualityService {
       }
 
       if (!input.recalculate) {
+        const currentStatus = String(record.calculationStatus ?? '').trim().toUpperCase();
+        const treatment = String(record.reportTreatment ?? '').trim().toUpperCase();
+        if ((currentStatus && currentStatus !== 'CALCULATED') || (treatment && treatment !== 'INCLUDED')) {
+          const status = currentStatus && currentStatus !== 'CALCULATED'
+            ? currentStatus === 'TRACKED_METRIC' ? 'TRACKED_ONLY' : currentStatus
+            : treatment === 'TRACKED_ONLY' ? 'TRACKED_ONLY' : 'MISSING_DATA';
+          return this.detail(record, {
+            reportingYear, recordYear, jurisdictionCountry, jurisdictionRegion,
+            jurisdictionSource: resolvedJurisdiction.source, jurisdictionAssumed: resolvedJurisdiction.assumed,
+            jurisdiction: organizationJurisdiction, status: status as CalculationStatus,
+            reason: record.calculationMessage ?? 'The current calculation excludes this record from emissions totals.',
+          });
+        }
         const historical = persistedCalculationDetail(record, this.detail(record, { reportingYear, jurisdiction: organizationJurisdiction, status: 'MISSING_FACTOR', reason: null }));
         if (historical) return historical as ReturnType<CalculationQualityService['detail']>;
       }
@@ -655,13 +670,15 @@ export class CalculationQualityService {
     jurisdiction: string;
     reportingYear: number;
   }): FactorMatch | null {
+    const policy = { organizationId: input.organizationId, allowDemoFactorsForCalculations: input.allowDemoFactors === true };
     const normalizedInputUnit = normalizeUnit(input.record.unit);
     const activityType = input.record.activityType;
 
     const legacyCandidates = input.factors.filter((factor) => {
-      if (!isInventoryFactorEligible(factor)) return false;
+      if (!isInventoryFactorEligible(factor) || !isFactorAllowedForWorkspace(factor, policy)) return false;
       if (factor.activityType !== activityType) return false;
       if (!unitsCompatible(input.record.unit, factor.unit)) return false;
+      if (!airTravelFactorMatchesRoute(activityType, input.record.activityMetadata, factor)) return false;
       if (factor.sourceYear && factor.sourceYear > input.reportingYear) return false;
       return Number.isFinite(Number(factor.factorValue));
     }).sort((a, b) => Number(b.sourceYear ?? 0) - Number(a.sourceYear ?? 0));
@@ -670,6 +687,7 @@ export class CalculationQualityService {
       (factor) =>
         factor.organizationId === input.organizationId &&
         factor.verified &&
+        (activityType !== 'ELECTRICITY' || factor.sourceYear === input.reportingYear) &&
         countryMatches(factor.country, input.jurisdictionCountry) &&
         regionMatchesExactly(factor.region || factor.jurisdiction, input.jurisdictionRegion),
     );
@@ -686,14 +704,15 @@ export class CalculationQualityService {
 
     const governedCandidates = input.governedFactors
       .filter(isInventoryFactorEligible)
+      .filter((version) => isFactorAllowedForWorkspace(version, policy))
       .filter((version) => version.factor.activityType === activityType)
       .filter((version) => unitsCompatible(input.record.unit, version.inputUnit))
+      .filter((version) => airTravelFactorMatchesRoute(activityType, input.record.activityMetadata, version))
       .filter((version) => Number.isFinite(Number(version.factorValue)))
       .filter((version) => version.source?.isActive !== false)
       .filter((version) =>
         ['VERIFIED', 'OFFICIAL'].includes(version.status) ||
-        (input.allowDemoFactors && version.confidenceLevel === 'DEMO') ||
-        isPilotElectricitySystemFactor(activityType, version),
+        (input.allowDemoFactors && version.confidenceLevel === 'DEMO'),
       );
 
     const exactProvinceYear = governedCandidates
@@ -733,7 +752,7 @@ export class CalculationQualityService {
       };
     }
 
-    const priorYear = governedCandidates
+    const priorYear = activityType === 'ELECTRICITY' ? undefined : governedCandidates
       .filter((version) => typeof version.factorYear === 'number' && version.factorYear < input.reportingYear)
       .filter((version) =>
         regionMatchesExactly(version.jurisdictionRegion, input.jurisdictionRegion) ||
@@ -753,7 +772,7 @@ export class CalculationQualityService {
       };
     }
 
-    const nearestYear = governedCandidates
+    const nearestYear = activityType === 'ELECTRICITY' ? undefined : governedCandidates
       .filter((version) =>
         regionMatchesExactly(version.jurisdictionRegion, input.jurisdictionRegion) ||
         (allowsCountryLevelFallback(activityType) &&
@@ -784,6 +803,7 @@ export class CalculationQualityService {
       (factor) =>
         factor.isSystemDefault &&
         factor.verified &&
+        (activityType !== 'ELECTRICITY' || factor.sourceYear === input.reportingYear) &&
         countryMatches(factor.country, input.jurisdictionCountry) &&
         regionMatchesExactly(factor.region || factor.jurisdiction, input.jurisdictionRegion),
     );
@@ -1030,6 +1050,13 @@ export class CalculationQualityService {
       costCad: record.costCad === null || record.costCad === undefined ? null : Number(record.costCad),
       costCurrency: record.costCurrency,
       notes: record.notes,
+      ...(record.activityType === 'ELECTRICITY' ? {
+        scopeLabel: 'Scope 2 — Location-based',
+        scope2AccountingMethod: 'LOCATION_BASED',
+        marketBasedScope2Status: 'NOT_CALCULATED',
+        marketBasedScope2Message:
+          'Market-based Scope 2 not calculated unless qualifying contractual data is provided.',
+      } : {}),
     };
   }
 }
@@ -1094,18 +1121,6 @@ function buildFactorSelectionMetadata(input: {
     reason,
     explanation: parts.join(' '),
   };
-}
-
-function isPilotElectricitySystemFactor(
-  activityType: string,
-  version: GovernedFactorVersion,
-) {
-  return (
-    activityType === 'ELECTRICITY' &&
-    version.factor.isSystem &&
-    version.factor.isActive &&
-    version.confidenceLevel === 'DEMO'
-  );
 }
 
 function unitsCompatible(fromUnit?: string | null, toUnit?: string | null) {
@@ -1315,6 +1330,8 @@ function isUnsupportedActivityUnit(unit: string) {
     'ton',
     'tonne',
     'ton-km',
+    'passenger-km',
+    'room-night',
     'km',
     'kg',
   ]);
