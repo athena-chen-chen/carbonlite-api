@@ -423,6 +423,7 @@ export class CustomerProvisioningService {
           include: {
             quotaPolicy: true,
             aiAuthorization: true,
+            legacyAiEntitlement: true,
             _count: {
               select: {
                 activityData: true,
@@ -481,6 +482,15 @@ export class CustomerProvisioningService {
               organization.aiAuthorization.expiresAt?.toISOString() ?? null,
             withdrawnAt:
               organization.aiAuthorization.withdrawnAt?.toISOString() ?? null,
+            basis: organization.aiAuthorization.basis,
+          }
+        : null,
+      legacyAiEntitlement: organization.legacyAiEntitlement
+        ? {
+            policyVersion: organization.legacyAiEntitlement.policyVersion,
+            cutoffAt: organization.legacyAiEntitlement.cutoffAt.toISOString(),
+            revokedAt:
+              organization.legacyAiEntitlement.revokedAt?.toISOString() ?? null,
           }
         : null,
     };

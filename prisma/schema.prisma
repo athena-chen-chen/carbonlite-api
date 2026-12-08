@@ -183,6 +183,14 @@ enum AiAuthorizationStatus {
   WITHDRAWN
 }
 
+// How an AI authorization was granted. LEGACY_SELF_SERVICE is in-app consent by a user of an
+// organization that existed before the AI authorization policy (see
+// OrganizationLegacyAiEntitlement); every other authorization is a platform-admin decision.
+enum AiAuthorizationBasis {
+  CUSTOMER_AUTHORIZATION
+  LEGACY_SELF_SERVICE
+}
+
 enum QuotaUsageType {
   DOCUMENT_UPLOAD
 }
@@ -328,6 +336,7 @@ model Organization {
   quotaPeriods        OrganizationQuotaPeriod[]
   quotaUsages         OrganizationQuotaUsage[]
   aiAuthorization     OrganizationAiAuthorization?
+  legacyAiEntitlement OrganizationLegacyAiEntitlement?
 
   // 缺的就是这两个
   activityData  ActivityData[]
@@ -949,6 +958,7 @@ model OrganizationAiAuthorization {
   expiresAt                        DateTime?
   withdrawnAt                      DateTime?
   withdrawalReference              String?
+  basis                            AiAuthorizationBasis  @default(CUSTOMER_AUTHORIZATION)
   createdAt                        DateTime              @default(now())
   updatedAt                        DateTime              @updatedAt
 
@@ -956,6 +966,20 @@ model OrganizationAiAuthorization {
 
   @@index([status, provider, processingScope])
   @@index([consentVersion])
+}
+
+// Eligibility for self-service AI consent, granted once by migration to organizations that
+// existed before the AI authorization policy. No application code path creates these rows,
+// so organizations created later are never eligible. Revocation is permanent.
+model OrganizationLegacyAiEntitlement {
+  organizationId      String    @id
+  policyVersion       String
+  cutoffAt            DateTime
+  createdAt           DateTime  @default(now())
+  revokedAt           DateTime?
+  revocationReference String?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 }
 
 model OrganizationQuota {
