@@ -417,7 +417,12 @@ export class AiAuthorizationService {
     return Boolean(
       authorization &&
       authorization.organization.isActive &&
-      (authorization.organization.customerStatus === 'ACTIVE' ||
+      // A customer authorization covers an ACTIVE organization. A legacy self-service consent
+      // never does: it stays valid only while the legacy entitlement is unrevoked and the
+      // organization is still PENDING or PILOT. Provisioning to ACTIVE therefore ends legacy AI
+      // until a customer authorization is recorded, and a revoked entitlement stays revoked.
+      ((authorization.basis !== AiAuthorizationBasis.LEGACY_SELF_SERVICE &&
+        authorization.organization.customerStatus === 'ACTIVE') ||
         (authorization.basis === AiAuthorizationBasis.LEGACY_SELF_SERVICE &&
           hasActiveLegacyEntitlement(authorization.organization))) &&
       authorization.status === AiAuthorizationStatus.ENABLED &&
