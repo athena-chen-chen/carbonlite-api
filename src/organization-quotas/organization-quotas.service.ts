@@ -189,7 +189,7 @@ export class OrganizationQuotasService {
         },
       });
       if (!policy?.enabled) return null;
-      this.assertUsageAllowed(policy.organization);
+      this.assertUsageAllowed(policy.organization, { aiExtraction: true });
 
       const now = input.now ?? new Date();
       await tx.aIJob.updateMany({
@@ -454,17 +454,22 @@ export class OrganizationQuotasService {
     await tx.$queryRaw`SELECT 1 AS "locked" FROM pg_advisory_xact_lock(hashtextextended(${organizationId}, 0))`;
   }
 
-  private assertUsageAllowed(organization: {
-    isActive: boolean;
-    customerStatus: string;
-    legacyAiEntitlement?: { revokedAt: Date | null } | null;
-  }) {
-    // A legacy organization keeps its PENDING status; its unrevoked entitlement admits it to
-    // quota-governed usage exactly like a PILOT organization.
+  private assertUsageAllowed(
+    organization: {
+      isActive: boolean;
+      customerStatus: string;
+      legacyAiEntitlement?: { revokedAt: Date | null } | null;
+    },
+    options: { aiExtraction?: boolean } = {},
+  ) {
+    // A legacy organization keeps its PENDING status; its entitlement admits it to
+    // quota-governed usage exactly like a PILOT organization. Revoking the entitlement
+    // (withdrawal or kill switch) removes AI extraction only: uploads and imports, which
+    // worked before consent, must keep working afterwards.
     const legacyEntitled =
       organization.customerStatus === 'PENDING' &&
       Boolean(organization.legacyAiEntitlement) &&
-      organization.legacyAiEntitlement?.revokedAt === null;
+      (!options.aiExtraction || organization.legacyAiEntitlement?.revokedAt === null);
     if (
       !organization.isActive ||
       (!['ACTIVE', 'PILOT'].includes(organization.customerStatus) && !legacyEntitled)
