@@ -62,11 +62,43 @@ describe('quota admission for legacy AI organizations', () => {
 
   it.each([
     ['a PENDING organization without an entitlement', { isActive: true, customerStatus: 'PENDING', legacyAiEntitlement: null }],
-    ['a PENDING organization with a revoked entitlement', { isActive: true, customerStatus: 'PENDING', legacyAiEntitlement: { revokedAt: new Date('2026-12-02T00:00:00Z') } }],
     ['a suspended organization even with an entitlement', { isActive: true, customerStatus: 'SUSPENDED', legacyAiEntitlement: { revokedAt: null } }],
     ['an inactive organization even with an entitlement', { isActive: false, customerStatus: 'PENDING', legacyAiEntitlement: { revokedAt: null } }],
   ])('still blocks %s', async (_name, organization) => {
     const { service } = subject(organization);
     await expect(service.assertImportRows('org-a', 1)).rejects.toThrow('Organization access is unavailable');
+  });
+
+  describe('after the legacy entitlement is revoked (withdrawal or kill switch)', () => {
+    const revoked = {
+      isActive: true,
+      customerStatus: 'PENDING',
+      legacyAiEntitlement: { revokedAt: new Date('2026-12-02T00:00:00Z') },
+    };
+
+    it('keeps spreadsheet and bulk import available within the row limit', async () => {
+      const { service } = subject(revoked);
+      await expect(service.assertImportRows('org-a', 500)).resolves.toBeUndefined();
+      await expect(service.assertImportRows('org-a', 501)).rejects.toMatchObject({
+        response: expect.objectContaining({ code: 'IMPORT_ROW_QUOTA_EXCEEDED' }),
+      });
+    });
+
+    it('keeps document upload available', async () => {
+      const { service, tx } = subject(revoked);
+      const accept = jest.fn().mockResolvedValue({ accepted: false, value: 'upload-result' });
+      await expect(
+        service.withUploadAcceptance(tx, { organizationId: 'org-a', fileSize: 1024 }, accept),
+      ).resolves.toBe('upload-result');
+      expect(accept).toHaveBeenCalled();
+    });
+
+    it('still blocks AI extraction', async () => {
+      const { service, tx } = subject(revoked);
+      await expect(
+        service.beginExtraction({ organizationId: 'org-a', documentId: 'doc-a' }),
+      ).rejects.toThrow('Organization access is unavailable');
+      expect(tx.aIJob.create).not.toHaveBeenCalled();
+    });
   });
 });
