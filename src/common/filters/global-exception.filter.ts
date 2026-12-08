@@ -13,6 +13,7 @@ import {
   captureAppError,
   wasAppErrorCaptured,
 } from '../monitoring/capture-app-error';
+import { isRequestBodyTooLargeError } from '../http/request-body-limits';
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
@@ -25,7 +26,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const status =
       exception instanceof HttpException
         ? exception.getStatus()
-        : HttpStatus.INTERNAL_SERVER_ERROR;
+        : isRequestBodyTooLargeError(exception)
+          ? HttpStatus.PAYLOAD_TOO_LARGE
+          : HttpStatus.INTERNAL_SERVER_ERROR;
 
     try {
       const route = typeof request.route?.path === 'string'
@@ -72,6 +75,10 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       if (exceptionResponse && typeof exceptionResponse === 'object') {
         return exceptionResponse as Record<string, unknown>;
       }
+    }
+
+    if (status === HttpStatus.PAYLOAD_TOO_LARGE) {
+      return { message: 'Request body is too large.' };
     }
 
     return {
