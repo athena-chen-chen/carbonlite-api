@@ -20,6 +20,14 @@ function subject(organization: Record<string, unknown>) {
   const tx = {
     $queryRaw: jest.fn().mockResolvedValue([]),
     organizationQuota: { findUnique: jest.fn().mockResolvedValue(policy(organization)) },
+    organization: { findUnique: jest.fn().mockResolvedValue({ timezone: 'UTC' }) },
+    organizationQuotaPeriod: {
+      findFirst: jest.fn().mockResolvedValue({
+        id: 'period-a',
+        startsAt: new Date('2026-12-01T00:00:00Z'),
+        endsAt: new Date('2099-01-01T00:00:00Z'),
+      }),
+    },
     aIJob: {
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       findFirst: jest.fn().mockResolvedValue(null),
