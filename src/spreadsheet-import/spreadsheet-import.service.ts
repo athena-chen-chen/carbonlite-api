@@ -14,6 +14,16 @@ import {
 import { SpreadsheetReviewRowQueryDto } from './dto/spreadsheet-review-row-query.dto';
 import { OrganizationQuotasService } from '../organization-quotas/organization-quotas.service';
 
+// Saving a review batch writes one row at a time inside a single transaction so
+// the batch is all-or-nothing. A valid 500-row batch (the organization row limit)
+// took about 6.3 s against the Production database on 2026-12-08, beyond
+// Prisma's default 5 s interactive-transaction timeout (P2028, nothing saved).
+// 30 s leaves headroom for that latency without holding the transaction open
+// indefinitely.
+export const SPREADSHEET_REVIEW_ROWS_TRANSACTION_OPTIONS = {
+  timeout: 30_000,
+} as const;
+
 @Injectable()
 export class SpreadsheetImportService {
   constructor(
@@ -233,7 +243,7 @@ export class SpreadsheetImportService {
         { organizationId, userId, fileSize: null },
         accept,
       );
-    });
+    }, SPREADSHEET_REVIEW_ROWS_TRANSACTION_OPTIONS);
 
     return {
       savedCount: dto.rows.length,
