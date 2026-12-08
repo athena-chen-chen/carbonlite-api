@@ -152,6 +152,40 @@ describe('legacy AI entitlement: provider gate', () => {
     const { service } = subject({ authorization: record });
     await expect(service.assertProviderRequestAllowed('org-legacy')).resolves.toBe(record);
   });
+
+  it('keeps the ACTIVE customer path for an organization that also holds a legacy entitlement', async () => {
+    const record = legacyAuthorization({
+      basis: 'CUSTOMER_AUTHORIZATION',
+      organization: legacyOrg({ customerStatus: 'ACTIVE', legacyAiEntitlement: { revokedAt: new Date('2026-12-08T11:30:00.000Z') } }),
+    });
+    const { service } = subject({ authorization: record });
+    await expect(service.assertProviderRequestAllowed('org-legacy')).resolves.toBe(record);
+  });
+
+  // B-7: provisioning a legacy organization to ACTIVE changes only the organization. A legacy
+  // self-service consent must not become a customer authorization, and a revoked entitlement
+  // must stay revoked.
+  it.each([
+    ['unrevoked legacy consent', { revokedAt: null }],
+    ['legacy consent revoked by the kill switch', { revokedAt: new Date('2026-12-08T11:30:00.000Z') }],
+    ['legacy consent without an entitlement row', null],
+  ])('denies an ACTIVE organization whose only authorization is an %s', async (_name, entitlement) => {
+    const record = legacyAuthorization({
+      organization: legacyOrg({ customerStatus: 'ACTIVE', legacyAiEntitlement: entitlement }),
+    });
+    const { service } = subject({ authorization: record });
+    await expect(service.assertProviderRequestAllowed('org-legacy')).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('reports AI as not enabled for an ACTIVE organization with only a legacy consent', async () => {
+    const record = legacyAuthorization({
+      organization: legacyOrg({ customerStatus: 'ACTIVE' }),
+    });
+    const { service } = subject({ authorization: record, organization: legacyOrg({ customerStatus: 'ACTIVE' }) });
+    await expect(service.getCustomerStatus('org-legacy')).resolves.toEqual(
+      expect.objectContaining({ enabled: false, legacyConsentAvailable: false }),
+    );
+  });
 });
 
 describe('legacy AI entitlement: customer status', () => {
