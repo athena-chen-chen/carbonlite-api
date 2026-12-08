@@ -40,6 +40,22 @@ const QUOTA_ORGANIZATION_SELECT = {
   legacyAiEntitlement: { select: { revokedAt: true } },
 } as const;
 
+type QuotaOrganization = {
+  customerStatus: string;
+  legacyAiEntitlement?: { revokedAt: Date | null } | null;
+};
+type CountedUsage = 'DOCUMENT_UPLOAD' | 'AI_EXTRACTION';
+
+// A legacy AI organization (PENDING, with a legacy entitlement) spends its period and daily
+// allowance on AI extraction attempts only. Ordinary uploads are not counted, so they keep
+// working as they did before the organization turned AI on. Paid-pilot organizations keep
+// upload-based accounting.
+function usesLegacyAiAccounting(organization: QuotaOrganization | null | undefined) {
+  return (
+    organization?.customerStatus === 'PENDING' && Boolean(organization.legacyAiEntitlement)
+  );
+}
+
 @Injectable()
 export class OrganizationQuotasService {
   constructor(private readonly prisma: PrismaService) {}
@@ -95,6 +111,7 @@ export class OrganizationQuotasService {
 
     const result = await accept();
     if (!result.accepted || !policy?.enabled) return result.value;
+    if (usesLegacyAiAccounting(policy.organization)) return result.value;
 
     if (!result.documentId) {
       throw new Error('Accepted uploads must provide a document ID.');
@@ -182,6 +199,9 @@ export class OrganizationQuotasService {
         where: { organizationId: input.organizationId },
         select: {
           enabled: true,
+          periodDays: true,
+          uploadLimit: true,
+          dailyUploadLimit: true,
           maxConcurrentExtractions: true,
           organization: {
             select: QUOTA_ORGANIZATION_SELECT,
@@ -244,6 +264,38 @@ export class OrganizationQuotasService {
         );
       }
 
+      if (usesLegacyAiAccounting(policy.organization)) {
+        // Every attempt counts, including retries and failures: each one can reach the provider.
+        const period = await this.ensureCurrentPeriod(
+          tx,
+          input.organizationId,
+          policy.periodDays,
+          now,
+        );
+        const day = await this.organizationDayBounds(tx, input.organizationId, now);
+        const [periodUsed, dailyUsed] = await this.countAiExtractionAttempts(
+          tx,
+          input.organizationId,
+          period,
+          day,
+          now,
+        );
+        if (periodUsed >= policy.uploadLimit) {
+          throw new QuotaExceededException(
+            'AI_EXTRACTION_PERIOD_QUOTA_EXCEEDED',
+            'Your organization has reached its AI extraction limit for this quota period.',
+            { limit: policy.uploadLimit, remaining: 0, resetAt: period.endsAt },
+          );
+        }
+        if (dailyUsed >= policy.dailyUploadLimit) {
+          throw new QuotaExceededException(
+            'AI_EXTRACTION_DAILY_QUOTA_EXCEEDED',
+            'Your organization has reached its daily AI extraction limit.',
+            { limit: policy.dailyUploadLimit, remaining: 0, resetAt: day.endsAt },
+          );
+        }
+      }
+
       return tx.aIJob.create({
         data: {
           organizationId: input.organizationId,
@@ -280,12 +332,18 @@ export class OrganizationQuotasService {
   async getStatus(organizationId: string, now = new Date()) {
     return this.prisma.$transaction(async (tx) => {
       await this.lockOrganization(tx, organizationId);
-      const policy = await tx.organizationQuota.findUnique({ where: { organizationId } });
+      const policy = await tx.organizationQuota.findUnique({
+        where: { organizationId },
+        include: { organization: { select: QUOTA_ORGANIZATION_SELECT } },
+      });
       if (!policy) return this.disabledStatus();
       if (!policy.enabled) return this.statusResponse(policy, null, 0, 0, 0);
 
       const period = await this.ensureCurrentPeriod(tx, organizationId, policy.periodDays, now);
       const day = await this.organizationDayBounds(tx, organizationId, now);
+      if (usesLegacyAiAccounting(policy.organization)) {
+        return this.legacyAiStatus(tx, policy, period, day, now);
+      }
       const [periodUsage, dailyUsage, runningExtractions] = await Promise.all([
         tx.organizationQuotaUsage.count({
           where: { periodId: period.id, usageType: QuotaUsageType.DOCUMENT_UPLOAD },
@@ -420,12 +478,52 @@ export class OrganizationQuotasService {
   ) {
     if (!policy.enabled || !period) return this.statusResponse(policy, null, 0, 0, 0);
     const day = await this.organizationDayBounds(tx, policy.organizationId, now);
+    const organization = await tx.organization.findUnique({
+      where: { id: policy.organizationId },
+      select: QUOTA_ORGANIZATION_SELECT,
+    });
+    if (usesLegacyAiAccounting(organization)) {
+      return this.legacyAiStatus(tx, policy, period, day, now);
+    }
     const [periodUsage, dailyUsage, running] = await Promise.all([
       tx.organizationQuotaUsage.count({ where: { periodId: period.id, usageType: QuotaUsageType.DOCUMENT_UPLOAD } }),
       tx.organizationQuotaUsage.count({ where: { periodId: period.id, usageType: QuotaUsageType.DOCUMENT_UPLOAD, occurredAt: { gte: day.startsAt, lte: now } } }),
       tx.aIJob.count({ where: { organizationId: policy.organizationId, jobType: AIJobType.EXTRACT_ACTIVITY_DATA, status: { in: [AIJobStatus.PENDING, AIJobStatus.RUNNING] }, leaseExpiresAt: { gt: now } } }),
     ]);
     return this.statusResponse(policy, period, periodUsage, dailyUsage, running);
+  }
+
+  private async countAiExtractionAttempts(
+    tx: TransactionClient,
+    organizationId: string,
+    period: { startsAt: Date },
+    day: { startsAt: Date },
+    now: Date,
+  ) {
+    const dayStart = day.startsAt > period.startsAt ? day.startsAt : period.startsAt;
+    const attempts = (since: Date) =>
+      tx.aIJob.count({
+        where: {
+          organizationId,
+          jobType: AIJobType.EXTRACT_ACTIVITY_DATA,
+          createdAt: { gte: since, lte: now },
+        },
+      });
+    return Promise.all([attempts(period.startsAt), attempts(dayStart)]);
+  }
+
+  private async legacyAiStatus(
+    tx: TransactionClient,
+    policy: OrganizationQuota,
+    period: OrganizationQuotaPeriod,
+    day: { startsAt: Date },
+    now: Date,
+  ) {
+    const [[periodUsage, dailyUsage], running] = await Promise.all([
+      this.countAiExtractionAttempts(tx, policy.organizationId, period, day, now),
+      tx.aIJob.count({ where: { organizationId: policy.organizationId, jobType: AIJobType.EXTRACT_ACTIVITY_DATA, status: { in: [AIJobStatus.PENDING, AIJobStatus.RUNNING] }, leaseExpiresAt: { gt: now } } }),
+    ]);
+    return this.statusResponse(policy, period, periodUsage, dailyUsage, running, 'AI_EXTRACTION');
   }
 
   private async ensureCurrentPeriod(
@@ -506,9 +604,13 @@ export class OrganizationQuotasService {
     periodUsage: number,
     dailyUsage: number,
     runningExtractions: number,
+    countedUsage: CountedUsage = 'DOCUMENT_UPLOAD',
   ) {
     return {
       enabled: policy.enabled,
+      // What the period and daily limits below count: document uploads, or, for legacy AI
+      // organizations, AI extraction attempts.
+      countedUsage,
       period: period ? { startsAt: period.startsAt, endsAt: period.endsAt } : null,
       uploads: {
         periodLimit: policy.uploadLimit,
