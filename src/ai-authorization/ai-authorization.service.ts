@@ -5,24 +5,60 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { AiAuthorizationStatus, Prisma } from '@prisma/client';
+import {
+  AiAuthorizationBasis,
+  AiAuthorizationStatus,
+  Prisma,
+  UserRole,
+} from '@prisma/client';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import type { AuthenticatedUser } from '../auth/auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   AI_PROVIDER_OPENAI,
   AI_SCOPE_DOCUMENT_EXTRACTION,
   AI_UNAVAILABLE_MESSAGE,
+  LEGACY_AI_CONSENT_MANAGED_MESSAGE,
+  LEGACY_AI_CONSENT_UNAVAILABLE_MESSAGE,
+  LEGACY_AI_CONSENT_VERSION,
+  LEGACY_AI_CUSTOMER_STATUSES,
+  LEGACY_AI_DEFAULT_QUOTA,
 } from './ai-authorization.constants';
+import { AcceptLegacyAiConsentDto } from './dto/accept-legacy-ai-consent.dto';
 import { RecordAiAuthorizationDto } from './dto/record-ai-authorization.dto';
+
+const ORGANIZATION_AI_SELECT = {
+  isActive: true,
+  customerStatus: true,
+  legacyAiEntitlement: { select: { revokedAt: true } },
+} as const;
+
+type OrganizationAiState = {
+  isActive: boolean;
+  customerStatus: string;
+  legacyAiEntitlement?: { revokedAt: Date | null } | null;
+};
 
 type AuthorizationWithOrganization =
   Prisma.OrganizationAiAuthorizationGetPayload<{
     include: {
       organization: {
-        select: { isActive: true; customerStatus: true };
+        select: typeof ORGANIZATION_AI_SELECT;
       };
     };
   }>;
+
+// An organization may use the legacy path only while its one-time entitlement is unrevoked
+// and it is still an active, unprovisioned (PENDING or PILOT) organization.
+function hasActiveLegacyEntitlement(organization: OrganizationAiState | null | undefined) {
+  return Boolean(
+    organization &&
+    organization.isActive &&
+    LEGACY_AI_CUSTOMER_STATUSES.includes(organization.customerStatus) &&
+    organization.legacyAiEntitlement &&
+    organization.legacyAiEntitlement.revokedAt === null,
+  );
+}
 
 @Injectable()
 export class AiAuthorizationService {
@@ -45,9 +81,19 @@ export class AiAuthorizationService {
       AI_PROVIDER_OPENAI,
       AI_SCOPE_DOCUMENT_EXTRACTION,
     );
+    const legacyConsentAvailable = authorization
+      ? false
+      : hasActiveLegacyEntitlement(
+          await this.prisma.organization.findUnique({
+            where: { id: organizationId },
+            select: ORGANIZATION_AI_SELECT,
+          }),
+        );
     return {
       enabled,
       status: authorization?.status ?? 'NOT_CONFIGURED',
+      basis: authorization?.basis ?? null,
+      legacyConsentAvailable,
       provider: authorization?.provider ?? AI_PROVIDER_OPENAI,
       processingScope:
         authorization?.processingScope ?? AI_SCOPE_DOCUMENT_EXTRACTION,
@@ -101,6 +147,7 @@ export class AiAuthorizationService {
           verifiedAt: new Date(),
           effectiveAt,
           expiresAt,
+          basis: AiAuthorizationBasis.CUSTOMER_AUTHORIZATION,
         },
         update: {
           status: dto.status,
@@ -116,6 +163,7 @@ export class AiAuthorizationService {
           expiresAt,
           withdrawnAt: null,
           withdrawalReference: null,
+          basis: AiAuthorizationBasis.CUSTOMER_AUTHORIZATION,
         },
       });
 
@@ -173,6 +221,17 @@ export class AiAuthorizationService {
           withdrawalReference: withdrawalReference.trim(),
         },
       });
+      // Withdrawing a self-service legacy consent also ends the organization's eligibility,
+      // so it cannot simply be consented again.
+      if (previous.basis === AiAuthorizationBasis.LEGACY_SELF_SERVICE) {
+        await tx.organizationLegacyAiEntitlement.updateMany({
+          where: { organizationId, revokedAt: null },
+          data: {
+            revokedAt: authorization.withdrawnAt ?? new Date(),
+            revocationReference: withdrawalReference.trim(),
+          },
+        });
+      }
 
       await this.auditLog.log(
         {
@@ -194,10 +253,127 @@ export class AiAuthorizationService {
             provider: authorization.provider,
             processingScope: authorization.processingScope,
             withdrawalReferencePresent: Boolean(authorization.withdrawalReference),
+            basis: previous.basis,
           },
         },
         tx,
       );
+
+      return authorization;
+    });
+  }
+
+  // In-app consent by a user of a legacy organization. Creates the organization's AI
+  // authorization (synthetic data only) and, if it has no quota policy, the legacy default
+  // quota. Never re-enables an authorization that exists for any other reason.
+  async acceptLegacyConsent(user: AuthenticatedUser, dto: AcceptLegacyAiConsentDto) {
+    if (dto.consentVersion !== LEGACY_AI_CONSENT_VERSION || dto.acknowledged !== true) {
+      throw new BadRequestException('The current AI consent must be acknowledged.');
+    }
+    const platformRole = user.platformRole ?? user.role;
+    const accountType = String(user.accountType ?? 'CUSTOMER').trim().toUpperCase();
+    if (platformRole === UserRole.ADMIN || accountType === 'PILOT_REVIEWER') {
+      throw new ForbiddenException(LEGACY_AI_CONSENT_UNAVAILABLE_MESSAGE);
+    }
+    const organizationId = user.organizationId;
+    if (!organizationId) throw new ForbiddenException(LEGACY_AI_CONSENT_UNAVAILABLE_MESSAGE);
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 AS "locked" FROM pg_advisory_xact_lock(hashtextextended(${organizationId}, 0))`;
+      const existing = await tx.organizationAiAuthorization.findUnique({
+        where: { organizationId },
+        include: { organization: { select: ORGANIZATION_AI_SELECT } },
+      });
+      if (existing) {
+        if (
+          existing.basis === AiAuthorizationBasis.LEGACY_SELF_SERVICE &&
+          this.isValidAuthorization(
+            existing,
+            new Date(),
+            AI_PROVIDER_OPENAI,
+            AI_SCOPE_DOCUMENT_EXTRACTION,
+          )
+        ) {
+          return existing;
+        }
+        throw new ConflictException(LEGACY_AI_CONSENT_MANAGED_MESSAGE);
+      }
+
+      const organization = await tx.organization.findUnique({
+        where: { id: organizationId },
+        select: ORGANIZATION_AI_SELECT,
+      });
+      if (!hasActiveLegacyEntitlement(organization)) {
+        throw new ForbiddenException(LEGACY_AI_CONSENT_UNAVAILABLE_MESSAGE);
+      }
+
+      const now = new Date();
+      const authorization = await tx.organizationAiAuthorization.create({
+        data: {
+          organizationId,
+          status: AiAuthorizationStatus.ENABLED,
+          basis: AiAuthorizationBasis.LEGACY_SELF_SERVICE,
+          consentVersion: LEGACY_AI_CONSENT_VERSION,
+          provider: AI_PROVIDER_OPENAI,
+          processingScope: AI_SCOPE_DOCUMENT_EXTRACTION,
+          evidenceReference: `in-app-acceptance:${user.id}:${now.toISOString()}`,
+          authorizedRepresentativeReference: `user:${user.id}`,
+          verifiedById: user.id,
+          verifiedAt: now,
+          effectiveAt: now,
+          expiresAt: null,
+        },
+        include: { organization: { select: ORGANIZATION_AI_SELECT } },
+      });
+
+      await this.auditLog.log(
+        {
+          organizationId,
+          userId: user.id,
+          action: 'AI_AUTHORIZATION_RECORDED',
+          entityType: 'OrganizationAiAuthorization',
+          entityId: organizationId,
+          description:
+            'Organization AI processing consent recorded in-app for a legacy organization (synthetic or test documents only).',
+          oldValue: null,
+          newValue: {
+            status: authorization.status,
+            basis: authorization.basis,
+            consentVersion: authorization.consentVersion,
+            provider: authorization.provider,
+            processingScope: authorization.processingScope,
+            acceptedByUserId: user.id,
+          },
+        },
+        tx,
+      );
+
+      const quota = await tx.organizationQuota.findUnique({ where: { organizationId } });
+      if (!quota) {
+        const policy = await tx.organizationQuota.create({
+          data: { organizationId, ...LEGACY_AI_DEFAULT_QUOTA },
+        });
+        await tx.organizationQuotaPeriod.create({
+          data: {
+            organizationId,
+            startsAt: now,
+            endsAt: new Date(now.getTime() + policy.periodDays * 24 * 60 * 60 * 1000),
+          },
+        });
+        await this.auditLog.log(
+          {
+            organizationId,
+            userId: user.id,
+            action: 'ORGANIZATION_QUOTA_CONFIGURED',
+            entityType: 'OrganizationQuota',
+            entityId: organizationId,
+            description: 'Applied the legacy AI default quota at consent.',
+            oldValue: null,
+            newValue: { ...LEGACY_AI_DEFAULT_QUOTA },
+          },
+          tx,
+        );
+      }
 
       return authorization;
     });
@@ -226,7 +402,7 @@ export class AiAuthorizationService {
       where: { organizationId },
       include: {
         organization: {
-          select: { isActive: true, customerStatus: true },
+          select: ORGANIZATION_AI_SELECT,
         },
       },
     });
@@ -241,7 +417,9 @@ export class AiAuthorizationService {
     return Boolean(
       authorization &&
       authorization.organization.isActive &&
-      authorization.organization.customerStatus === 'ACTIVE' &&
+      (authorization.organization.customerStatus === 'ACTIVE' ||
+        (authorization.basis === AiAuthorizationBasis.LEGACY_SELF_SERVICE &&
+          hasActiveLegacyEntitlement(authorization.organization))) &&
       authorization.status === AiAuthorizationStatus.ENABLED &&
       authorization.provider === provider &&
       authorization.processingScope === processingScope &&

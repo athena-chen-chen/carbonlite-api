@@ -33,6 +33,13 @@ type UploadAcceptance<T> = {
   metadata?: Prisma.InputJsonValue;
 };
 
+
+const QUOTA_ORGANIZATION_SELECT = {
+  isActive: true,
+  customerStatus: true,
+  legacyAiEntitlement: { select: { revokedAt: true } },
+} as const;
+
 @Injectable()
 export class OrganizationQuotasService {
   constructor(private readonly prisma: PrismaService) {}
@@ -66,7 +73,7 @@ export class OrganizationQuotasService {
       where: { organizationId: input.organizationId },
       include: {
         organization: {
-          select: { isActive: true, customerStatus: true },
+          select: QUOTA_ORGANIZATION_SELECT,
         },
       },
     });
@@ -149,7 +156,7 @@ export class OrganizationQuotasService {
         enabled: true,
         maxImportRows: true,
         organization: {
-          select: { isActive: true, customerStatus: true },
+          select: QUOTA_ORGANIZATION_SELECT,
         },
       },
     });
@@ -177,7 +184,7 @@ export class OrganizationQuotasService {
           enabled: true,
           maxConcurrentExtractions: true,
           organization: {
-            select: { isActive: true, customerStatus: true },
+            select: QUOTA_ORGANIZATION_SELECT,
           },
         },
       });
@@ -450,10 +457,17 @@ export class OrganizationQuotasService {
   private assertUsageAllowed(organization: {
     isActive: boolean;
     customerStatus: string;
+    legacyAiEntitlement?: { revokedAt: Date | null } | null;
   }) {
+    // A legacy organization keeps its PENDING status; its unrevoked entitlement admits it to
+    // quota-governed usage exactly like a PILOT organization.
+    const legacyEntitled =
+      organization.customerStatus === 'PENDING' &&
+      Boolean(organization.legacyAiEntitlement) &&
+      organization.legacyAiEntitlement?.revokedAt === null;
     if (
       !organization.isActive ||
-      !['ACTIVE', 'PILOT'].includes(organization.customerStatus)
+      (!['ACTIVE', 'PILOT'].includes(organization.customerStatus) && !legacyEntitled)
     ) {
       throw new ForbiddenException(
         'Organization access is unavailable. Please contact an administrator.',
