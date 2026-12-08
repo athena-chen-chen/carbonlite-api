@@ -27,3 +27,24 @@ it('preserves the original response when the logger throws and body is hostile',
   expect(() => new GlobalExceptionFilter().catch(new HttpException('Existing public message', 503), host)).not.toThrow();
   expect(json).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 503, message: 'Existing public message' }));
 });
+it('maps a request body over the parser limit to 413 without reporting it as a server error', () => {
+  const logger = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  jest.mocked(captureAppError).mockClear();
+  const json = jest.fn(); const status = jest.fn(() => ({ json }));
+  const request = { method: 'POST', originalUrl: '/api/spreadsheet-import/review-rows' };
+  const host = { switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ status }) }) } as ArgumentsHost;
+  const tooLarge = Object.assign(new Error('request entity too large'), { type: 'entity.too.large', status: 413, statusCode: 413, expose: true });
+  new GlobalExceptionFilter().catch(tooLarge, host);
+  expect(status).toHaveBeenCalledWith(413);
+  expect(json).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 413, message: 'Request body is too large.' }));
+  expect(logger).not.toHaveBeenCalled();
+  expect(captureAppError).not.toHaveBeenCalled();
+});
+it('keeps other non-HTTP errors as 500', () => {
+  jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  const json = jest.fn(); const status = jest.fn(() => ({ json }));
+  const request = { method: 'POST', originalUrl: '/api/test' };
+  const host = { switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ status }) }) } as ArgumentsHost;
+  new GlobalExceptionFilter().catch(Object.assign(new Error('x'), { type: 'entity.too.large', status: 500 }), host);
+  expect(status).toHaveBeenCalledWith(500);
+});

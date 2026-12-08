@@ -10,6 +10,7 @@ import { PerfTimer, SLOW_REQUEST_THRESHOLD_MS } from './common/monitoring/perfor
 import { initSentry } from './sentry';
 import { configureHttpSecurity } from './common/security/http-security';
 import { RecoveryAccessPolicy, restoreAccessGate } from './common/security/restore-access-gate';
+import { configureRequestBodyLimits } from './common/http/request-body-limits';
 
 async function bootstrap() {
   initSentry();
@@ -50,6 +51,8 @@ async function bootstrap() {
   });
 
   configureHttpSecurity(app);
+  // Route-scoped JSON limit for spreadsheet imports; all other routes keep the default.
+  configureRequestBodyLimits(app);
   app.setGlobalPrefix('api', {
     exclude: [{ path: 'debug/sentry', method: RequestMethod.GET }],
   });
