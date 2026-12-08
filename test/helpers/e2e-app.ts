@@ -10,6 +10,7 @@ import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/prisma/prisma.service';
 import { assertSafeTestDatabaseTarget } from './database-safety';
 import { configureHttpSecurity } from '../../src/common/security/http-security';
+import { configureRequestBodyLimits } from '../../src/common/http/request-body-limits';
 
 export async function createE2eApp(options?: {
   globalFilters?: ExceptionFilter[];
@@ -31,6 +32,8 @@ export async function createE2eApp(options?: {
     DOCUMENT_UPLOAD_RATE_LIMIT: '10000',
     AI_EXTRACTION_RATE_LIMIT: '10000',
   });
+  // Same order as main.ts.
+  configureRequestBodyLimits(app);
   app.setGlobalPrefix('api', {
     exclude: options?.enableSentryDebugRoute
       ? [{ path: 'debug/sentry', method: RequestMethod.GET }]
